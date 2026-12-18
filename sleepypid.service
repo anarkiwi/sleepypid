@@ -1,5 +1,6 @@
 [Unit]
 Description=SleepyPi management
+Before=time-sync.target
 
 [Service]
 Type=simple

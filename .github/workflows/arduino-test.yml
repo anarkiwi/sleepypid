@@ -26,5 +26,9 @@ jobs:
           PATH=~/bin:$PATH arduino-cli lib install LowPower_LowPowerLab
           PATH=~/bin:$PATH arduino-cli lib install ArduinoJson
           PATH=~/bin:$PATH arduino-cli lib install CRC32
+      - name: Check formatting
+        run: |
+          pip install clang-format
+          clang-format --dry-run --Werror --style=LLVM sleepypi/sleepypi.ino
       - name: Compile Sketch
         run: PATH=~/bin:$PATH arduino-cli compile --fqbn arduino:avr:fio sleepypi/sleepypi.ino

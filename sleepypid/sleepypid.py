@@ -23,23 +23,43 @@ from prometheus_client import Gauge, start_http_server
 
 MIN_SLEEP_MINS = 15
 MAX_SLEEP_MINS = (6 * 60) - MIN_SLEEP_MINS
-MEAN_V = 'mean1mSupplyVoltage'
-MEAN_C = 'mean1mRpiCurrent'
+MEAN_V = "mean1mSupplyVoltage"
+MEAN_C = "mean1mRpiCurrent"
 SHUTDOWN_TIMEOUT = 60
-PROMETHEUS_PREFIX = 'sleepypi_'
+PROMETHEUS_PREFIX = "sleepypi_"
+# An RTC reading before this epoch has lost its time (battery or oscillator).
+MIN_VALID_UNIXTIME = 1700000000
+RTC_SYSFS = "/sys/class/rtc"
+RTC_KERNEL_DRIVER = "pcf8523"
 prometheus_prefix = PROMETHEUS_PREFIX
 prometheus_gauges = {}
 
 # Published resting open-circuit volts per cell -> SOC%, ascending (see interp_soc).
 OCV_CURVES = {
-    'lifepo4': (
-        (2.500, 0), (3.000, 10), (3.175, 20), (3.200, 30), (3.225, 40),
-        (3.250, 50), (3.275, 60), (3.300, 70), (3.325, 80), (3.350, 90),
+    "lifepo4": (
+        (2.500, 0),
+        (3.000, 10),
+        (3.175, 20),
+        (3.200, 30),
+        (3.225, 40),
+        (3.250, 50),
+        (3.275, 60),
+        (3.300, 70),
+        (3.325, 80),
+        (3.350, 90),
         (3.400, 100),
     ),
-    'lead-acid': (
-        (1.893, 0), (1.918, 10), (1.943, 20), (1.968, 30), (1.993, 40),
-        (2.017, 50), (2.040, 60), (2.062, 70), (2.083, 80), (2.103, 90),
+    "lead-acid": (
+        (1.893, 0),
+        (1.918, 10),
+        (1.943, 20),
+        (1.968, 30),
+        (1.993, 40),
+        (2.017, 50),
+        (2.040, 60),
+        (2.062, 70),
+        (2.083, 80),
+        (2.103, 90),
         (2.122, 100),
     ),
 }
@@ -51,12 +71,15 @@ class SerialException(Exception):
 
 def get_temp():
     """Return CPU temperature."""
-    return float(open('/sys/class/thermal/thermal_zone0/temp', encoding='utf-8').read()) / 1e3
+    return (
+        float(open("/sys/class/thermal/thermal_zone0/temp", encoding="utf-8").read())
+        / 1e3
+    )
 
 
 def get_uptime():
     """Return uptime in seconds."""
-    with open('/proc/uptime', encoding='utf-8') as uptime:
+    with open("/proc/uptime", encoding="utf-8") as uptime:
         return float(uptime.read().split()[0])
 
 
@@ -135,7 +158,7 @@ def charging_duty_scale(args, charging):
     """
     if charging:
         return 1.0
-    return max(0.0, min(1.0, getattr(args, 'not_charging_duty_scale', 1.0)))
+    return max(0.0, min(1.0, getattr(args, "not_charging_duty_scale", 1.0)))
 
 
 def policy_duty(soc, args, scales):
@@ -157,25 +180,28 @@ def send_command(command, args):
 
     try:
         pserial = serial.Serial(
-            port=args.port, baudrate=args.speed,
-            timeout=args.timeout, write_timeout=args.timeout)
-        command_bytes = ('%s\r' % json.dumps(command)).encode()
+            port=args.port,
+            baudrate=args.speed,
+            timeout=args.timeout,
+            write_timeout=args.timeout,
+        )
+        command_bytes = ("%s\r" % json.dumps(command)).encode()
         pserial.write(command_bytes)
-        response_bytes = b''
+        response_bytes = b""
         while True:
             serial_byte = pserial.read()
-            if len(serial_byte) == 0 or serial_byte in (b'\r', 'b\n'):
+            if len(serial_byte) == 0 or serial_byte in (b"\r", b"\n"):
                 break
             response_bytes += serial_byte
     except serial.serialutil.SerialException as err:
         raise SerialException from err
     summary = {
-        'command': json.loads(command_bytes.decode()),
-        'response': {},
+        "command": json.loads(command_bytes.decode()),
+        "response": {},
     }
     if response_bytes:
-        summary['response'] = json.loads(response_bytes.decode())
-        command_error = summary['response'].get('error', None)
+        summary["response"] = json.loads(response_bytes.decode())
+        command_error = summary["response"].get("error", None)
 
     log_json(args.log, summary, args.prometheus)
     return (summary, command_error)
@@ -183,33 +209,33 @@ def send_command(command, args):
 
 def configure_sleepypi(args):
     """Set SleepyPi's firmware defaults."""
-    summary, command_error  = send_command({'command': 'getconfig'}, args)
-    response = summary.get('response', '')
+    summary, command_error = send_command({"command": "getconfig"}, args)
+    response = summary.get("response", "")
     if command_error or command_error is None:
-        print('getconfig failed')
+        print("getconfig failed")
         sys.exit(-1)
 
     pid_config = {
-        'shutdownVoltage': args.deepsleepvoltage,
-        'startupVoltage': args.shutdownvoltage,
-        'snoozeTimeout': SHUTDOWN_TIMEOUT * 2,
-        'overrideEnabled': args.overrideenabled,
-        'shutdownRpiCurrent': args.shutdowncurrent,
+        "shutdownVoltage": args.deepsleepvoltage,
+        "startupVoltage": args.shutdownvoltage,
+        "snoozeTimeout": SHUTDOWN_TIMEOUT * 2,
+        "overrideEnabled": args.overrideenabled,
+        "shutdownRpiCurrent": args.shutdowncurrent,
     }
     pi_config = {
-        'shutdownVoltage': response['shutdownVoltage'],
-        'startupVoltage': response['startupVoltage'],
-        'snoozeTimeout': response['snoozeTimeout'],
-        'overrideEnabled': response['overrideEnabled'],
-        'shutdownRpiCurrent': response['shutdownRpiCurrent'],
+        "shutdownVoltage": response["shutdownVoltage"],
+        "startupVoltage": response["startupVoltage"],
+        "snoozeTimeout": response["snoozeTimeout"],
+        "overrideEnabled": response["overrideEnabled"],
+        "shutdownRpiCurrent": response["shutdownRpiCurrent"],
     }
 
     if pid_config != pi_config:
         for k, v in pid_config.items():
-            single_command = {'command': 'setconfig', k: v}
+            single_command = {"command": "setconfig", k: v}
             response, command_error = send_command(single_command, args)
             if command_error or command_error is None:
-                print('setconfig failed')
+                print("setconfig failed")
                 sys.exit(-1)
 
 
@@ -244,8 +270,8 @@ def log_prometheus(prometheus, obj):
         gauge = prometheus_gauges.get(key)
         if gauge is None:
             gauge = Gauge(
-                "%s%s" % (prometheus_prefix, key),
-                "sleepypi telemetry %s" % key)
+                "%s%s" % (prometheus_prefix, key), "sleepypi telemetry %s" % key
+            )
             prometheus_gauges[key] = gauge
         gauge.set(value)
 
@@ -255,22 +281,24 @@ def log_json(log, obj, prometheus=True):
 
     if os.path.isdir(log):
         ns_time = int(time.time_ns() / 1e6)
-        log_dir = os.path.join(log, '%s-%u' % (platform.node(), ns_time))
+        log_dir = os.path.join(log, "%s-%u" % (platform.node(), ns_time))
         if not os.path.exists(log_dir):
             os.mkdir(log_dir)
-        log_path = os.path.join(log_dir, 'sleepypi.%u' % ns_time)
+        log_path = os.path.join(log_dir, "sleepypi.%u" % ns_time)
     else:
         log_path = log
 
-    obj.update({
-        'timestamp': time.time(),
-        'utctimestamp': str(datetime.datetime.utcnow()),
-        'loadavg': os.getloadavg(),
-        'uptime': get_uptime(),
-        'cputempc': get_temp(),
-    })
-    with open(log_path, 'a', encoding='utf-8') as logfile:
-        logfile.write(json.dumps(obj) + '\n')
+    obj.update(
+        {
+            "timestamp": time.time(),
+            "utctimestamp": str(datetime.datetime.utcnow()),
+            "loadavg": os.getloadavg(),
+            "uptime": get_uptime(),
+            "cputempc": get_temp(),
+        }
+    )
+    with open(log_path, "a", encoding="utf-8") as logfile:
+        logfile.write(json.dumps(obj) + "\n")
 
     log_prometheus(prometheus, obj)
 
@@ -279,11 +307,13 @@ def daylength_hours(day_of_year, latitude):
     """Daylight hours for a day-of-year and latitude (Forsythe et al. 1995)."""
     lat = math.radians(latitude)
     theta = 0.2163108 + 2 * math.atan(
-        0.9671396 * math.tan(0.00860 * (day_of_year - 186)))
+        0.9671396 * math.tan(0.00860 * (day_of_year - 186))
+    )
     phi = math.asin(0.39795 * math.cos(theta))
     p = 0.8333  # sun's apparent radius + refraction at sunrise/sunset
-    arg = ((math.sin(math.radians(p)) + math.sin(lat) * math.sin(phi)) /
-           (math.cos(lat) * math.cos(phi)))
+    arg = (math.sin(math.radians(p)) + math.sin(lat) * math.sin(phi)) / (
+        math.cos(lat) * math.cos(phi)
+    )
     arg = max(-1.0, min(1.0, arg))
     return 24.0 - (24.0 / math.pi) * math.acos(arg)
 
@@ -292,10 +322,9 @@ def seasonal_light(args, when=None):
     """Today's clear-sky solar energy as a fraction of the year's range [0,1].
 
     Energy, not daylength, drives this: winter's low sun angle cuts daily charge
-    far more than the shorter day implies (clear-sky energy bottoms out near
-    0.27x its summer peak at mid-latitudes, versus ~0.6x for daylength).
+    far more than the shorter day implies.
     """
-    latitude = getattr(args, 'latitude', 0)
+    latitude = getattr(args, "latitude", 0)
     when = when or datetime.date.today()
     energies = [clearsky_radiation(day, latitude) for day in range(1, 366)]
     emin, emax = min(energies), max(energies)
@@ -316,7 +345,7 @@ def seasonal_duty_scale(args, when=None):
     same SOC must buy a lower duty. This is a policy about reserve, kept
     separate from SOC, which stays a measurement.
     """
-    floor = getattr(args, 'winter_duty_scale', 1.0)
+    floor = getattr(args, "winter_duty_scale", 1.0)
     if floor >= 1.0:
         return 1.0
     return ramp_scale(floor, seasonal_light(args, when))
@@ -328,7 +357,7 @@ def forecast_duty_scale(args, factor):
     factor is the expected clear-sky fraction [0,1]; less light -> lower duty,
     so the node sheds load BEFORE the pack sags rather than after.
     """
-    floor = getattr(args, 'forecast_duty_scale', 1.0)
+    floor = getattr(args, "forecast_duty_scale", 1.0)
     if floor >= 1.0 or factor is None:
         return 1.0
     return ramp_scale(floor, factor)
@@ -361,14 +390,18 @@ def calc_soc(mean_v, args):
     policy belongs in the duty scales, not in a moved goalpost here.
     """
     # TODO: IR-compensate with MEAN_C; a loaded reading sits below true OCV.
-    curve = OCV_CURVES.get(getattr(args, 'battery_chemistry', 'linear'))
+    curve = OCV_CURVES.get(getattr(args, "battery_chemistry", "linear"))
     if curve:
         return interp_soc(mean_v / args.battery_cells, curve)
     if mean_v >= args.fullvoltage:
         return 100
     if mean_v <= args.shutdownvoltage:
         return 0
-    return (mean_v - args.shutdownvoltage) / (args.fullvoltage - args.shutdownvoltage) * 100
+    return (
+        (mean_v - args.shutdownvoltage)
+        / (args.fullvoltage - args.shutdownvoltage)
+        * 100
+    )
 
 
 def extraterrestrial_radiation(day_of_year, latitude):
@@ -383,9 +416,15 @@ def extraterrestrial_radiation(day_of_year, latitude):
     arg = max(-1.0, min(1.0, -math.tan(lat) * math.tan(decl)))
     sunset = math.acos(arg)
     gsc = 0.0820  # solar constant, MJ/m^2/min
-    ra = (24 * 60 / math.pi) * gsc * dr * (
-        sunset * math.sin(lat) * math.sin(decl) +
-        math.cos(lat) * math.cos(decl) * math.sin(sunset))
+    ra = (
+        (24 * 60 / math.pi)
+        * gsc
+        * dr
+        * (
+            sunset * math.sin(lat) * math.sin(decl)
+            + math.cos(lat) * math.cos(decl) * math.sin(sunset)
+        )
+    )
     return max(0.0, ra)
 
 
@@ -419,8 +458,8 @@ def forecast_light_factor(daily_ghi, when, latitude):
 
 def parse_open_meteo(payload):
     """Open-Meteo daily payload -> per-day GHI in MJ/m^2 (shortwave_radiation_sum)."""
-    daily = payload.get('daily', {})
-    values = daily.get('shortwave_radiation_sum', [])
+    daily = payload.get("daily", {})
+    values = daily.get("shortwave_radiation_sum", [])
     return [None if v is None else float(v) for v in values]
 
 
@@ -434,11 +473,11 @@ def parse_metservice(payload):
     live response (MetService is a paid plan). Confirm the field layout before
     relying on it; only this parser and forecast_request should need changing.
     """
-    dims = payload.get('dimensions', {})
-    times = dims.get('time', {}).get('data', [])
-    var = payload.get('variables', {}).get('radiation.shortwave', {})
-    values = var.get('data', [])
-    nodata = payload.get('noData')
+    dims = payload.get("dimensions", {})
+    times = dims.get("time", {}).get("data", [])
+    var = payload.get("variables", {}).get("radiation.shortwave", {})
+    values = var.get("data", [])
+    nodata = payload.get("noData")
     daily = defaultdict(float)
     for ts, val in zip(times, values):
         if val is None or (nodata is not None and val == nodata):
@@ -449,45 +488,51 @@ def parse_metservice(payload):
 
 
 FORECAST_PARSERS = {
-    'open-meteo': parse_open_meteo,
-    'metservice': parse_metservice,
+    "open-meteo": parse_open_meteo,
+    "metservice": parse_metservice,
 }
 
 
 def forecast_request(args):
     """Build (url, headers, body) for the configured forecast provider."""
-    if args.forecast_provider == 'open-meteo':
-        base = args.forecast_url or 'https://api.open-meteo.com/v1/forecast'
-        query = urllib.parse.urlencode({
-            'latitude': args.latitude,
-            'longitude': args.longitude,
-            'daily': 'shortwave_radiation_sum',
-            'forecast_days': args.forecast_days,
-            'timezone': 'UTC',
-        })
-        return ('%s?%s' % (base, query), {}, None)
-    if args.forecast_provider == 'metservice':
-        base = args.forecast_url or 'https://forecast-v2.metoceanapi.com/point/time'
-        body = json.dumps({
-            'points': [{'lon': args.longitude, 'lat': args.latitude}],
-            'variables': ['radiation.shortwave'],
-            'time': {
-                'from': datetime.datetime.now(
-                    datetime.timezone.utc).strftime('%Y-%m-%dT%H:00:00Z'),
-                'interval': '1h',
-                'repeat': args.forecast_days * 24,
-            },
-        }).encode()
-        headers = {'x-api-key': args.forecast_key, 'Content-Type': 'application/json'}
+    if args.forecast_provider == "open-meteo":
+        base = args.forecast_url or "https://api.open-meteo.com/v1/forecast"
+        query = urllib.parse.urlencode(
+            {
+                "latitude": args.latitude,
+                "longitude": args.longitude,
+                "daily": "shortwave_radiation_sum",
+                "forecast_days": args.forecast_days,
+                "timezone": "UTC",
+            }
+        )
+        return ("%s?%s" % (base, query), {}, None)
+    if args.forecast_provider == "metservice":
+        base = args.forecast_url or "https://forecast-v2.metoceanapi.com/point/time"
+        body = json.dumps(
+            {
+                "points": [{"lon": args.longitude, "lat": args.latitude}],
+                "variables": ["radiation.shortwave"],
+                "time": {
+                    "from": datetime.datetime.now(datetime.timezone.utc).strftime(
+                        "%Y-%m-%dT%H:00:00Z"
+                    ),
+                    "interval": "1h",
+                    "repeat": args.forecast_days * 24,
+                },
+            }
+        ).encode()
+        headers = {"x-api-key": args.forecast_key, "Content-Type": "application/json"}
         return (base, headers, body)
-    raise ValueError('unknown forecast provider %s' % args.forecast_provider)
+    raise ValueError("unknown forecast provider %s" % args.forecast_provider)
 
 
 def fetch_forecast(args):
     """Fetch and JSON-decode the raw forecast payload (network IO)."""
     url, headers, body = forecast_request(args)
     request = urllib.request.Request(
-        url, data=body, headers=headers, method='POST' if body else 'GET')
+        url, data=body, headers=headers, method="POST" if body else "GET"
+    )
     with urllib.request.urlopen(request, timeout=args.forecast_timeout) as resp:
         return json.loads(resp.read().decode())
 
@@ -495,7 +540,7 @@ def fetch_forecast(args):
 def load_json_cache(path):
     """Return the cached JSON object, or None if absent/unreadable."""
     try:
-        with open(path, encoding='utf-8') as cache:
+        with open(path, encoding="utf-8") as cache:
             return json.loads(cache.read())
     except (OSError, ValueError):
         return None
@@ -506,7 +551,7 @@ def save_json_cache(path, obj):
     parent = os.path.dirname(path)
     if parent and not os.path.exists(parent):
         os.makedirs(parent, exist_ok=True)
-    with open(path, 'w', encoding='utf-8') as cache:
+    with open(path, "w", encoding="utf-8") as cache:
         cache.write(json.dumps(obj))
 
 
@@ -520,24 +565,24 @@ def forecast_status(args, factor, age, cache, outcome):
     restarts every wake.
     """
     status = {
-        'forecast_factor': factor,
-        'forecast_age_seconds': -1.0 if age is None else age,
-        'forecast_fetch_ok': int(outcome == 'live'),
-        'forecast_fetch_error': int(outcome == 'error'),
+        "forecast_factor": factor,
+        "forecast_age_seconds": -1.0 if age is None else age,
+        "forecast_fetch_ok": int(outcome == "live"),
+        "forecast_fetch_error": int(outcome == "error"),
     }
-    errors = (cache or {}).get('errors', {})
+    errors = (cache or {}).get("errors", {})
     for provider in FORECAST_PARSERS:
-        key = provider.replace('-', '_')
-        status['forecast_source_' + key] = int(provider == args.forecast_provider)
-        status['forecast_errors_' + key] = errors.get(provider, 0)
+        key = provider.replace("-", "_")
+        status["forecast_source_" + key] = int(provider == args.forecast_provider)
+        status["forecast_errors_" + key] = errors.get(provider, 0)
     return status
 
 
 def record_forecast_error(args, cache):
     """Increment and persist the per-provider error count, keeping any cached factor."""
     if cache is None:
-        cache = {'ts': 0, 'errors': {}}
-    errors = cache.setdefault('errors', {})
+        cache = {"ts": 0, "errors": {}}
+    errors = cache.setdefault("errors", {})
     errors[args.forecast_provider] = errors.get(args.forecast_provider, 0) + 1
     try:
         save_json_cache(args.forecast_cache, cache)
@@ -559,45 +604,176 @@ def update_forecast(args, now=None, fetcher=fetch_forecast):
     if now is None:
         now = time.time()
     cache = load_json_cache(args.forecast_cache)
-    if cache and 'factor' in cache:
-        age = now - cache.get('ts', 0)
+    if cache and "factor" in cache:
+        age = now - cache.get("ts", 0)
         if age < args.forecast_refresh_hours * 3600:
-            return cache['factor'], forecast_status(args, cache['factor'], age, cache, 'cache')
+            return cache["factor"], forecast_status(
+                args, cache["factor"], age, cache, "cache"
+            )
     try:
         daily = FORECAST_PARSERS[args.forecast_provider](fetcher(args))
         when = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).date()
         factor = forecast_light_factor(daily, when, args.latitude)
         new_cache = {
-            'ts': now, 'provider': args.forecast_provider,
-            'lat': args.latitude, 'lon': args.longitude,
-            'factor': factor, 'daily_ghi': daily,
-            'errors': (cache or {}).get('errors', {}),
+            "ts": now,
+            "provider": args.forecast_provider,
+            "lat": args.latitude,
+            "lon": args.longitude,
+            "factor": factor,
+            "daily_ghi": daily,
+            "errors": (cache or {}).get("errors", {}),
         }
         save_json_cache(args.forecast_cache, new_cache)
-        return factor, forecast_status(args, factor, 0.0, new_cache, 'live')
+        return factor, forecast_status(args, factor, 0.0, new_cache, "live")
     except (OSError, ValueError, KeyError):
         cache = record_forecast_error(args, cache)
-        if 'factor' in cache:
-            age = now - cache.get('ts', 0)
+        if "factor" in cache:
+            age = now - cache.get("ts", 0)
             if age < args.forecast_max_age_hours * 3600:
-                return cache['factor'], forecast_status(args, cache['factor'], age, cache, 'error')
-        return 1.0, forecast_status(args, 1.0, None, cache, 'error')
+                return cache["factor"], forecast_status(
+                    args, cache["factor"], age, cache, "error"
+                )
+        return 1.0, forecast_status(args, 1.0, None, cache, "error")
 
 
 def forecast_enabled(args):
     """True when forecast scaling is opted in (a scale and a real provider)."""
-    return (getattr(args, 'forecast_duty_scale', 1.0) < 1.0 and
-            getattr(args, 'forecast_provider', 'none') != 'none')
+    return (
+        getattr(args, "forecast_duty_scale", 1.0) < 1.0
+        and getattr(args, "forecast_provider", "none") != "none"
+    )
+
+
+def ntp_synchronized(runner=subprocess.run):
+    """True iff systemd reports the system clock as NTP synchronized."""
+    try:
+        result = runner(
+            ["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+    return result.returncode == 0 and result.stdout.strip() == "yes"
+
+
+def kernel_rtc_bound(sysfs=RTC_SYSFS):
+    """True if the kernel has bound its PCF8523 driver to the hat's RTC."""
+    try:
+        entries = sorted(os.listdir(sysfs))
+    except OSError:
+        return False
+    for entry in entries:
+        if not entry.startswith("rtc"):
+            continue
+        try:
+            with open(os.path.join(sysfs, entry, "name"), encoding="utf-8") as name:
+                if RTC_KERNEL_DRIVER in name.read():
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def step_clock(unixtime):
+    """Step the system clock (CLOCK_REALTIME) to unixtime."""
+    time.clock_settime(time.CLOCK_REALTIME, float(unixtime))
+
+
+def rtc_command(command, args, sender):
+    """Send an RTC command; return its response, or None on any failure."""
+    try:
+        summary, command_error = sender(command, args)
+    except SerialException:
+        return None
+    response = (summary or {}).get("response", {})
+    if command_error or command_error is None or "unixtime" not in response:
+        return None
+    return response
+
+
+def sync_rtc(
+    args,
+    now=None,
+    synced=None,
+    sender=send_command,
+    set_clock=step_clock,
+    sysfs=RTC_SYSFS,
+):
+    """Reconcile the system clock and the hat's RTC, which the firmware owns.
+
+    With NTP synchronized the system clock is the reference, and a drifted RTC
+    is set over serial (the firmware re-arms any pending alarm). Without NTP the
+    RTC restores the system clock, forward only: the clock already carries the
+    last saved time, so an RTC behind it is the one that is wrong.
+    """
+    kernel_bound = kernel_rtc_bound(sysfs)
+    if kernel_bound:
+        print(
+            "warning: kernel rtc-%s driver is bound and can cancel the hat's "
+            "wake alarm; see docs/rtc.md" % RTC_KERNEL_DRIVER,
+            file=sys.stderr,
+        )
+    response = rtc_command({"command": "gettime"}, args, sender)
+    if response is None:
+        status = {"rtc_sync_ok": 0}
+        log_json(args.log, dict(status), args.prometheus)
+        return status
+    if now is None:
+        now = time.time()
+    if synced is None:
+        synced = ntp_synchronized()
+    rtc_unixtime = response["unixtime"]
+    offset = rtc_unixtime - now
+    status = {
+        "rtc_sync_ok": 1,
+        "rtc_offset_seconds": offset,
+        "ntp_synced": int(synced),
+        "rtc_set": 0,
+        "clock_stepped": 0,
+        "rtc_kernel_driver": int(kernel_bound),
+    }
+    if synced:
+        if abs(offset) > args.rtc_max_drift:
+            settime = {"command": "settime", "unixtime": int(round(now))}
+            status["rtc_set"] = int(rtc_command(settime, args, sender) is not None)
+    elif (
+        response.get("rtcRunning")
+        and rtc_unixtime > MIN_VALID_UNIXTIME
+        and offset > args.rtc_max_drift
+    ):
+        try:
+            set_clock(rtc_unixtime)
+            status["clock_stepped"] = 1
+        except OSError:
+            pass
+    log_json(args.log, dict(status), args.prometheus)
+    return status
 
 
 def call_script(script, timeout=SHUTDOWN_TIMEOUT):
     """Call an external script with a timeout."""
-    return subprocess.call(['timeout', str(timeout), script])
+    return subprocess.call(["timeout", str(timeout), script])
+
+
+def safe_sync_rtc(args):
+    """sync_rtc that never raises into the event loop."""
+    try:
+        return sync_rtc(args)
+    except (OSError, ValueError, KeyError, TypeError) as err:
+        print("rtc sync failed: %s" % err, file=sys.stderr)
+        return None
 
 
 def loop(args):
     """Event loop."""
 
+    next_rtc_sync = 0
+    if args.rtc_sync:
+        safe_sync_rtc(args)
+        next_rtc_sync = time.time() + args.rtc_sync_interval_mins * 60
     sample_count = 0
     window_stats = defaultdict(list)
     window_diffs = {}
@@ -607,56 +783,60 @@ def loop(args):
     next_forecast = 0
     history_max_age = args.voltage_history_max_age_hours * 3600
     voltage_history = prune_voltage_history(
-        load_json_cache(args.voltage_history) or [], time.time(), history_max_age)
+        load_json_cache(args.voltage_history) or [], time.time(), history_max_age
+    )
     # fail awake: an unknown charge state must never strand the node asleep.
     charging = True
 
-    # TODO: sync sleepypi rtc with settime/hwclock -w if out of sync
     while True:
+        if args.rtc_sync and time.time() >= next_rtc_sync:
+            safe_sync_rtc(args)
+            next_rtc_sync = time.time() + args.rtc_sync_interval_mins * 60
         if forecast_enabled(args) and time.time() >= next_forecast:
             forecast_factor, forecast_telemetry = update_forecast(args)
             next_forecast = time.time() + args.forecast_refresh_hours * 3600
         summary = None
         try:
-            summary, command_error = send_command({'command': 'sensors'}, args)
+            summary, command_error = send_command({"command": "sensors"}, args)
         except SerialException:
             pass
         if summary and not command_error:
-            response = summary.get('response', None)
+            response = summary.get("response", None)
             if response:
                 sample_count += 1
                 for stat in (MEAN_C, MEAN_V):
                     window_stats[stat].append(response[stat])
-                for stat in ('cputempc',):
+                for stat in ("cputempc",):
                     window_stats[stat].append(summary[stat])
                 for stat in window_stats:
-                    window_stats[stat] = window_stats[stat][-(args.window_samples):]
+                    window_stats[stat] = window_stats[stat][-(args.window_samples) :]
                     if len(window_stats[stat]) > 1:
                         window_diffs[stat] = mean_diff(window_stats[stat])
                 now = time.time()
                 voltage_history = prune_voltage_history(
-                    voltage_history + [[now, response[MEAN_V]]], now, history_max_age)
+                    voltage_history + [[now, response[MEAN_V]]], now, history_max_age
+                )
                 trend = voltage_trend(voltage_history, args.charge_min_span_mins * 60)
-                charging = charging_state(
-                    trend, args.charge_trend_threshold, charging)
+                charging = charging_state(trend, args.charge_trend_threshold, charging)
                 if window_diffs and sample_count >= args.window_samples:
                     soc = calc_soc(response[MEAN_V], args)
                     seasonal_scale = seasonal_duty_scale(args)
                     cloud_scale = forecast_duty_scale(args, forecast_factor)
                     charge_scale = charging_duty_scale(args, charging)
                     duty = policy_duty(
-                        soc, args, (seasonal_scale, cloud_scale, charge_scale))
+                        soc, args, (seasonal_scale, cloud_scale, charge_scale)
+                    )
                     window_summary = {
-                        'window_diffs': window_diffs,
-                        'soc': soc,
-                        'duty': duty,
-                        'charging': charging,
-                        'seasonal_duty_scale': seasonal_scale,
-                        'forecast_duty_scale': cloud_scale,
-                        'charging_duty_scale': charge_scale,
+                        "window_diffs": window_diffs,
+                        "soc": soc,
+                        "duty": duty,
+                        "charging": charging,
+                        "seasonal_duty_scale": seasonal_scale,
+                        "forecast_duty_scale": cloud_scale,
+                        "charging_duty_scale": charge_scale,
                     }
                     if trend is not None:
-                        window_summary['voltage_trend'] = trend
+                        window_summary["voltage_trend"] = trend
                     if forecast_enabled(args):
                         window_summary.update(forecast_telemetry)
                     log_json(args.log, window_summary, args.prometheus)
@@ -668,9 +848,13 @@ def loop(args):
                         pass
 
                     if args.sleepscript and (sample_count % args.window_samples == 0):
-                        duration = sleep_duty_seconds(duty, args.minsleepmins, args.maxsleepmins)
+                        duration = sleep_duty_seconds(
+                            duty, args.minsleepmins, args.maxsleepmins
+                        )
                         if duration:
-                            send_command({'command': 'snooze', 'duration': duration}, args)
+                            send_command(
+                                {"command": "snooze", "duration": duration}, args
+                            )
                             call_script(args.sleepscript)
                             sys.exit(0)
 
@@ -678,166 +862,279 @@ def loop(args):
         time.sleep(args.polltime)
 
 
-def parse_args():
+def parse_args(argv=None):
+    """Parse command line arguments (sys.argv when argv is None)."""
     DEFAULT_POLL_TIME = int(60)
-    DEFAULT_WINDOW_SAMPLES = int(15 * DEFAULT_POLL_TIME / 60) # 15m
-    parser = argparse.ArgumentParser(description='sleepypi hat manager')
+    DEFAULT_WINDOW_SAMPLES = int(15 * DEFAULT_POLL_TIME / 60)  # 15m
+    parser = argparse.ArgumentParser(description="sleepypi hat manager")
+    parser.add_argument("--port", default="/dev/ttyAMA1", help="sleepypi serial port")
+    parser.add_argument("--speed", default=9600, type=int, help="sleepypi baudrate")
     parser.add_argument(
-        '--port', default='/dev/ttyAMA1',
-        help='sleepypi serial port')
+        "--timeout", default=5, type=int, help="sleepypi serial timeout"
+    )
     parser.add_argument(
-        '--speed', default=9600, type=int,
-        help='sleepypi baudrate')
+        "--polltime",
+        default=DEFAULT_POLL_TIME,
+        type=int,
+        help="sleepypi sensor poll period",
+    )
     parser.add_argument(
-        '--timeout', default=5, type=int,
-        help='sleepypi serial timeout')
+        "--log",
+        default="/var/log/sleepypid.log",
+        help="if a file, log to this file, if a directory, log telemetry in a subdirectory",
+    )
     parser.add_argument(
-        '--polltime', default=DEFAULT_POLL_TIME, type=int,
-        help='sleepypi sensor poll period')
+        "--window_samples",
+        default=DEFAULT_WINDOW_SAMPLES,
+        type=int,
+        help="window size for sample results",
+    )
     parser.add_argument(
-        '--log', default='/var/log/sleepypid.log',
-        help='if a file, log to this file, if a directory, log telemetry in a subdirectory')
+        "--battery-chemistry",
+        default="linear",
+        choices=["linear"] + sorted(OCV_CURVES),
+        help="battery chemistry; a chemistry interpolates its resting OCV curve "
+        "for SOC and ignores --fullvoltage (and so the seasonal/forecast "
+        'scaling of it). "linear" keeps the legacy ramp between '
+        "--shutdownvoltage and --fullvoltage",
+    )
     parser.add_argument(
-        '--window_samples', default=DEFAULT_WINDOW_SAMPLES, type=int,
-        help='window size for sample results')
+        "--battery-cells",
+        default=0,
+        type=int,
+        help="cells in series; required with --battery-chemistry (e.g. 8 for a "
+        "24V LiFePO4 pack), as OCV curves are per cell",
+    )
     parser.add_argument(
-        '--battery-chemistry', default='linear', choices=['linear'] + sorted(OCV_CURVES),
-        help='battery chemistry; a chemistry interpolates its resting OCV curve '
-             'for SOC and ignores --fullvoltage (and so the seasonal/forecast '
-             'scaling of it). "linear" keeps the legacy ramp between '
-             '--shutdownvoltage and --fullvoltage')
+        "--not-charging-duty-scale",
+        default=1.0,
+        type=float,
+        help="scale the duty cycle by this while the pack is not charging, so "
+        "the node sleeps harder overnight (1.0 disables)",
+    )
     parser.add_argument(
-        '--battery-cells', default=0, type=int,
-        help='cells in series; required with --battery-chemistry (e.g. 8 for a '
-             '24V LiFePO4 pack), as OCV curves are per cell')
+        "--charge-trend-threshold",
+        default=0.01,
+        type=float,
+        help="volts/hour above which the pack counts as charging; at or below "
+        "it (including flat) it does not",
+    )
     parser.add_argument(
-        '--not-charging-duty-scale', default=1.0, type=float,
-        help='scale the duty cycle by this while the pack is not charging, so '
-             'the node sleeps harder overnight (1.0 disables)')
+        "--charge-min-span-mins",
+        default=180,
+        type=int,
+        help="minimum baseline for a charge trend. A solar pack drifts slowly, "
+        "so short spans are mostly sensor noise: on a 24V LiFePO4 pack a "
+        "30m span misread ~45%% of the night as charging, 3h under 5%%",
+    )
     parser.add_argument(
-        '--charge-trend-threshold', default=0.01, type=float,
-        help='volts/hour above which the pack counts as charging; at or below '
-             'it (including flat) it does not')
+        "--voltage-history",
+        default="/var/lib/sleepypid/voltage.json",
+        help="where supply voltage samples persist, so a trend can be measured "
+        "across a sleep",
+    )
     parser.add_argument(
-        '--charge-min-span-mins', default=180, type=int,
-        help='minimum baseline for a charge trend. A solar pack drifts slowly, '
-             'so short spans are mostly sensor noise: on a 24V LiFePO4 pack a '
-             '30m span misread ~45%% of the night as charging, 3h under 5%%')
+        "--voltage-history-max-age-hours",
+        default=24.0,
+        type=float,
+        help="discard persisted voltage samples older than this",
+    )
     parser.add_argument(
-        '--voltage-history', default='/var/lib/sleepypid/voltage.json',
-        help='where supply voltage samples persist, so a trend can be measured '
-             'across a sleep')
+        "--deepsleepvoltage",
+        default=12.8,
+        type=float,
+        help="voltage at which sleepypi will disable power itself",
+    )
     parser.add_argument(
-        '--voltage-history-max-age-hours', default=24.0, type=float,
-        help='discard persisted voltage samples older than this')
+        "--shutdownvoltage",
+        default=12.9,
+        type=float,
+        help="voltage at which sleepyid will disable power",
+    )
     parser.add_argument(
-        '--deepsleepvoltage', default=12.8, type=float,
-        help='voltage at which sleepypi will disable power itself')
+        "--shutdowncurrent",
+        default=250,
+        type=int,
+        help="current in mA at which the Pi is considered shutdown",
+    )
     parser.add_argument(
-        '--shutdownvoltage', default=12.9, type=float,
-        help='voltage at which sleepyid will disable power')
+        "--fullvoltage",
+        default=13.3,
+        type=float,
+        help="voltage at which the battery is considered full (the "
+        "lightest-day value when --winter-fullvoltage is set)",
+    )
     parser.add_argument(
-        '--shutdowncurrent', default=250, type=int,
-        help='current in mA at which the Pi is considered shutdown')
+        "--winter-duty-scale",
+        default=1.0,
+        type=float,
+        help="duty scale at the darkest day of the year, ramping to 1.0 at the "
+        "lightest by clear-sky solar energy. Winter offers less energy "
+        "than the pack can be relied on to replace, so the same SOC buys "
+        "a lower duty and banks the difference (1.0 disables)",
+    )
     parser.add_argument(
-        '--fullvoltage', default=13.3, type=float,
-        help='voltage at which the battery is considered full (the '
-             'lightest-day value when --winter-fullvoltage is set)')
+        "--latitude",
+        default=0.0,
+        type=float,
+        help="site latitude in degrees (negative south) for --winter-duty-scale",
+    )
     parser.add_argument(
-        '--winter-duty-scale', default=1.0, type=float,
-        help='duty scale at the darkest day of the year, ramping to 1.0 at the '
-             'lightest by clear-sky solar energy. Winter offers less energy '
-             'than the pack can be relied on to replace, so the same SOC buys '
-             'a lower duty and banks the difference (1.0 disables)')
+        "--longitude",
+        default=0.0,
+        type=float,
+        help="site longitude in degrees (negative west) for the solar forecast",
+    )
     parser.add_argument(
-        '--latitude', default=0.0, type=float,
-        help='site latitude in degrees (negative south) for --winter-duty-scale')
+        "--forecast-duty-scale",
+        default=1.0,
+        type=float,
+        help="duty scale when the solar forecast shows no sunlight, ramping to "
+        "1.0 at a clear forecast, so the node banks energy BEFORE a cloudy "
+        "spell rather than after it (1.0 disables)",
+    )
     parser.add_argument(
-        '--longitude', default=0.0, type=float,
-        help='site longitude in degrees (negative west) for the solar forecast')
+        "--forecast-provider",
+        default="open-meteo",
+        choices=sorted(FORECAST_PARSERS) + ["none"],
+        help="solar forecast source; open-meteo is keyless, metservice is the "
+        "paid NZ MetService API and needs --forecast-key",
+    )
     parser.add_argument(
-        '--forecast-duty-scale', default=1.0, type=float,
-        help='duty scale when the solar forecast shows no sunlight, ramping to '
-             '1.0 at a clear forecast, so the node banks energy BEFORE a cloudy '
-             'spell rather than after it (1.0 disables)')
+        "--forecast-key",
+        default="",
+        help="API key for the forecast provider (required for metservice, a "
+        "paid plan from console.metoceanapi.com)",
+    )
     parser.add_argument(
-        '--forecast-provider', default='open-meteo',
-        choices=sorted(FORECAST_PARSERS) + ['none'],
-        help='solar forecast source; open-meteo is keyless, metservice is the '
-             'paid NZ MetService API and needs --forecast-key')
+        "--forecast-days",
+        default=3,
+        type=int,
+        help="number of forecast days to average available sunlight over",
+    )
     parser.add_argument(
-        '--forecast-key', default='',
-        help='API key for the forecast provider (required for metservice, a '
-             'paid plan from console.metoceanapi.com)')
+        "--forecast-cache",
+        default="/var/lib/sleepypid/forecast.json",
+        help="file to persist the last forecast across sleep cycles",
+    )
     parser.add_argument(
-        '--forecast-days', default=3, type=int,
-        help='number of forecast days to average available sunlight over')
+        "--forecast-refresh-hours",
+        default=6.0,
+        type=float,
+        help="re-fetch the forecast no more often than this",
+    )
     parser.add_argument(
-        '--forecast-cache', default='/var/lib/sleepypid/forecast.json',
-        help='file to persist the last forecast across sleep cycles')
+        "--forecast-max-age-hours",
+        default=48.0,
+        type=float,
+        help="hold the last forecast this long on fetch failure before "
+        "reverting to the seasonal-only threshold",
+    )
     parser.add_argument(
-        '--forecast-refresh-hours', default=6.0, type=float,
-        help='re-fetch the forecast no more often than this')
+        "--forecast-timeout",
+        default=15,
+        type=int,
+        help="solar forecast HTTP timeout in seconds",
+    )
     parser.add_argument(
-        '--forecast-max-age-hours', default=48.0, type=float,
-        help='hold the last forecast this long on fetch failure before '
-             'reverting to the seasonal-only threshold')
+        "--forecast-url",
+        default="",
+        help="override the forecast provider base URL (mainly for testing)",
+    )
     parser.add_argument(
-        '--forecast-timeout', default=15, type=int,
-        help='solar forecast HTTP timeout in seconds')
+        "--soc-sleep-gamma",
+        default=1.0,
+        type=float,
+        help="exponent bending the SOC->sleep curve; >1 sleeps harder at low "
+        "charge (e.g. 2.0 ~triples the sleep at 50%% SOC), 1.0 is linear",
+    )
     parser.add_argument(
-        '--forecast-url', default='',
-        help='override the forecast provider base URL (mainly for testing)')
+        "--minsleepmins",
+        default=MIN_SLEEP_MINS,
+        type=float,
+        help="minimum time to sleep",
+    )
     parser.add_argument(
-        '--soc-sleep-gamma', default=1.0, type=float,
-        help='exponent bending the SOC->sleep curve; >1 sleeps harder at low '
-             'charge (e.g. 2.0 ~triples the sleep at 50%% SOC), 1.0 is linear')
+        "--maxsleepmins",
+        default=MAX_SLEEP_MINS,
+        type=float,
+        help="maximum time to sleep",
+    )
     parser.add_argument(
-        '--minsleepmins', default=MIN_SLEEP_MINS, type=float,
-        help='minimum time to sleep')
+        "--overrideenabled",
+        default=1,
+        type=int,
+        help="enable the sleepypi power override button",
+    )
     parser.add_argument(
-        '--maxsleepmins', default=MAX_SLEEP_MINS, type=float,
-        help='maximum time to sleep')
+        "--sleepscript", default="", help="script to run to clean poweroff"
+    )
+    parser.add_argument("--startscript", default="", help="script to run on startup")
     parser.add_argument(
-        '--overrideenabled', default=1, type=int,
-        help='enable the sleepypi power override button')
-    parser.add_argument('--sleepscript', default='',
-        help='script to run to clean poweroff')
-    parser.add_argument('--startscript', default='',
-        help='script to run on startup')
+        "--argjson", default="", help="file with JSON to override arguments"
+    )
     parser.add_argument(
-        '--argjson', default='',
-        help='file with JSON to override arguments')
+        "--prometheus-port",
+        default=9110,
+        type=int,
+        help="port to expose Prometheus metrics on",
+    )
     parser.add_argument(
-        '--prometheus-port', default=9110, type=int,
-        help='port to expose Prometheus metrics on')
-    parser.add_argument(
-        '--prometheus-prefix', default=PROMETHEUS_PREFIX,
-        help='prefix for exported Prometheus metric names (set empty for bare names)')
-    parser.add_argument('--prometheus', dest='prometheus', action='store_true')
-    parser.add_argument('--no-prometheus', dest='prometheus', action='store_false')
+        "--prometheus-prefix",
+        default=PROMETHEUS_PREFIX,
+        help="prefix for exported Prometheus metric names (set empty for bare names)",
+    )
+    parser.add_argument("--prometheus", dest="prometheus", action="store_true")
+    parser.add_argument("--no-prometheus", dest="prometheus", action="store_false")
     parser.set_defaults(prometheus=True)
-    main_args = parser.parse_args()
+    parser.add_argument(
+        "--rtc-sync",
+        dest="rtc_sync",
+        action="store_true",
+        help="sync the system clock and the hat's RTC over serial",
+    )
+    parser.add_argument("--no-rtc-sync", dest="rtc_sync", action="store_false")
+    parser.set_defaults(rtc_sync=True)
+    parser.add_argument(
+        "--rtc-max-drift",
+        default=2.0,
+        type=float,
+        help="seconds of RTC/system clock offset tolerated before correcting",
+    )
+    parser.add_argument(
+        "--rtc-sync-interval-mins",
+        default=60.0,
+        type=float,
+        help="minutes between RTC syncs",
+    )
+    main_args = parser.parse_args(argv)
     assert main_args.shutdownvoltage > main_args.deepsleepvoltage
     assert main_args.fullvoltage > main_args.shutdownvoltage
     assert main_args.soc_sleep_gamma > 0
     assert main_args.charge_trend_threshold >= 0
-    for scale in ('not_charging_duty_scale', 'winter_duty_scale',
-                  'forecast_duty_scale'):
-        assert 0.0 <= getattr(main_args, scale) <= 1.0, '%s must be 0..1' % scale
-    if main_args.battery_chemistry != 'linear':
-        assert main_args.battery_cells > 0, \
-            '--battery-chemistry requires --battery-cells'
+    for scale in (
+        "not_charging_duty_scale",
+        "winter_duty_scale",
+        "forecast_duty_scale",
+    ):
+        assert 0.0 <= getattr(main_args, scale) <= 1.0, "%s must be 0..1" % scale
+    if main_args.battery_chemistry != "linear":
+        assert (
+            main_args.battery_cells > 0
+        ), "--battery-chemistry requires --battery-cells"
     if main_args.winter_duty_scale < 1.0:
-        assert main_args.latitude, '--winter-duty-scale requires --latitude'
-    if forecast_enabled(main_args) and main_args.forecast_provider == 'metservice':
-        assert main_args.forecast_key, '--forecast-provider metservice requires --forecast-key'
+        assert main_args.latitude, "--winter-duty-scale requires --latitude"
+    if forecast_enabled(main_args) and main_args.forecast_provider == "metservice":
+        assert (
+            main_args.forecast_key
+        ), "--forecast-provider metservice requires --forecast-key"
     return main_args
 
 
 def override_args(main_args):
+    """Override parsed arguments from the --argjson file, if any."""
     if main_args.argjson:
-        with open(main_args.argjson, encoding='utf-8') as f:
+        with open(main_args.argjson, encoding="utf-8") as f:
             argjson = json.loads(f.read())
             for k, v in argjson.items():
                 if hasattr(main_args, k):
@@ -845,9 +1142,10 @@ def override_args(main_args):
     return main_args
 
 
-if __name__ == '__main__':
-    main_args = parse_args()
-    main_args = override_args(main_args)
+def main(argv=None):
+    """Parse arguments, configure the hat and run the event loop."""
+    global prometheus_prefix  # pylint: disable=global-statement
+    main_args = override_args(parse_args(argv))
     if main_args.prometheus:
         prometheus_prefix = main_args.prometheus_prefix
         start_http_server(main_args.prometheus_port)
@@ -855,3 +1153,7 @@ if __name__ == '__main__':
         call_script(main_args.startscript)
     configure_sleepypi(main_args)
     loop(main_args)
+
+
+if __name__ == "__main__":
+    main()
