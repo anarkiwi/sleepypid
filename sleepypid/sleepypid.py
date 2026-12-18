@@ -71,10 +71,8 @@ class SerialException(Exception):
 
 def get_temp():
     """Return CPU temperature."""
-    return (
-        float(open("/sys/class/thermal/thermal_zone0/temp", encoding="utf-8").read())
-        / 1e3
-    )
+    with open("/sys/class/thermal/thermal_zone0/temp", encoding="utf-8") as temp:
+        return float(temp.read()) / 1e3
 
 
 def get_uptime():
@@ -291,7 +289,9 @@ def log_json(log, obj, prometheus=True):
     obj.update(
         {
             "timestamp": time.time(),
-            "utctimestamp": str(datetime.datetime.utcnow()),
+            "utctimestamp": str(
+                datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+            ),
             "loadavg": os.getloadavg(),
             "uptime": get_uptime(),
             "cputempc": get_temp(),
@@ -777,7 +777,6 @@ def loop(args):
     sample_count = 0
     window_stats = defaultdict(list)
     window_diffs = {}
-    ticker = 0
     forecast_factor = 1.0
     forecast_telemetry = {}
     next_forecast = 0
@@ -858,7 +857,6 @@ def loop(args):
                             call_script(args.sleepscript)
                             sys.exit(0)
 
-        ticker += 1
         time.sleep(args.polltime)
 
 
