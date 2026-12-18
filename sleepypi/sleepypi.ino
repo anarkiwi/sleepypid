@@ -43,7 +43,7 @@ const configType defaultConfig{
     true, // overrideEnabled
 };
 
-const char fwVersion[] = "1.0.4";
+const char fwVersion[] = "1.0.5";
 const byte bufferSize = 192;
 const byte alarmPin = 0;
 const byte buttonPin = 1;
@@ -54,6 +54,8 @@ const unsigned long overrideInterval = 120;
 const time_t minSnoozeDurationMin = 2;
 // RTC day alarm must be set < 24h in the future to avoid wraparound.
 const time_t maxSnoozeDurationMin = (24 * 60) - minSnoozeDurationMin;
+// Wake the Pi this long after the snooze duration if no RTC alarm arrives.
+const unsigned long alarmGraceSecs = 120;
 // Power cycle for this long if Pi is stuck in shutdown.
 #define RESETMS (3 * 1e3)
 
@@ -87,7 +89,7 @@ const cmdHandler endOfHandlers = {
 bool powerState = false;
 bool powerStateOverride = false;
 bool requestedPowerState = true;
-bool gotAlarm = false;
+volatile bool gotAlarm = false;
 bool alarmSet = false;
 byte i = 0;
 char cmdBuffer[bufferSize] = {};
@@ -102,6 +104,8 @@ unsigned long lastButtonCheck = 0;
 unsigned long snoozeTime = 0;
 unsigned long lastSetPowerTime = 0;
 time_t snoozeUnixtime = 0;
+uint32_t alarmUnixtime = 0;
+unsigned long snoozeDurationSecs = 0;
 
 DynamicJsonDocument doc(bufferSize);
 
@@ -129,6 +133,21 @@ void disableAlarm() {
   SleepyPi.enableAlarm(false);
   alarmSet = false;
   gotAlarm = false;
+  alarmUnixtime = 0;
+  snoozeDurationSecs = 0;
+}
+
+// Program the RTC alarm for alarmUnixtime, or wake immediately if it has
+// already passed.
+void armAlarm(uint32_t nowUnixtime) {
+  if (alarmUnixtime <= nowUnixtime) {
+    alarmSet = true;
+    gotAlarm = true;
+    return;
+  }
+  DateTime alarmTime(alarmUnixtime);
+  SleepyPi.setAlarm(alarmTime.hour(), alarmTime.minute());
+  enableAlarm();
 }
 
 void initRtc() {
@@ -243,7 +262,12 @@ const char *handleSetTime() {
   }
   DateTime nowTime(nowUnixtime);
   SleepyPi.setTime(nowTime);
+  if (alarmSet && !gotAlarm) {
+    armAlarm(nowUnixtime);
+  }
   handleGetTime();
+  doc["alarmunixtime"] = alarmUnixtime;
+  doc["alarmset"] = alarmSet;
   return "";
 }
 
@@ -253,9 +277,10 @@ const char *handleSnooze() {
     return "invalid snooze duration";
   }
   DateTime nowTime(SleepyPi.readTime());
-  DateTime alarmTime(nowTime.unixtime() + (duration * 60));
-  SleepyPi.setAlarm(alarmTime.hour(), alarmTime.minute());
-  enableAlarm();
+  snoozeDurationSecs = (unsigned long)duration * 60UL;
+  alarmUnixtime = nowTime.unixtime() + (uint32_t)snoozeDurationSecs;
+  armAlarm(nowTime.unixtime());
+  DateTime alarmTime(alarmUnixtime);
   doc["duration"] = duration;
   doc["alarmhour"] = alarmTime.hour();
   doc["alarmminute"] = alarmTime.minute();
@@ -341,6 +366,8 @@ const char *handleDefaultConfig() {
 const char *handleGetLastSnooze() {
   doc["lastsnoozeunixtime"] = snoozeUnixtime;
   doc["lastsnoozeuptimems"] = snoozeTime;
+  doc["alarmunixtime"] = alarmUnixtime;
+  doc["alarmset"] = alarmSet;
   return "";
 }
 
@@ -481,22 +508,31 @@ unsigned long timeDiff(unsigned long x, unsigned long nowTime) {
 
 bool timedOut(unsigned long x, unsigned long nowTime,
               unsigned long timeoutSecs) {
-  return timeDiff(x, nowTime) > (timeoutSecs * 1000);
+  return timeDiff(x, nowTime) > (timeoutSecs * 1000UL);
 }
 
 void loop() {
   if (getCmd()) {
     handleCmd();
   }
+  unsigned long nowTime = millis();
+  bool alarmPending = alarmSet && !gotAlarm;
+  if (alarmPending &&
+      timedOut(snoozeTime, nowTime, snoozeDurationSecs + alarmGraceSecs)) {
+    gotAlarm = true;
+  }
+  if (timedOut(lastPollTime, nowTime, sampleInterval)) {
+    pollSample();
+    lastPollTime = nowTime;
+    // The RTC passed the alarm time without delivering an interrupt.
+    if (alarmPending && SleepyPi.readTime().unixtime() >= alarmUnixtime) {
+      gotAlarm = true;
+    }
+  }
   if (gotAlarm) {
     requestedPowerState = true;
     disableAlarm();
     bootmsg();
-  }
-  unsigned long nowTime = millis();
-  if (timedOut(lastPollTime, nowTime, sampleInterval)) {
-    pollSample();
-    lastPollTime = nowTime;
   }
   if (lastButtonCheck != lastButtonTime) {
     lastButtonCheck = lastButtonTime;
