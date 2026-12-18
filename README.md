@@ -102,9 +102,17 @@ When solar forecast scaling is enabled, these are also exported:
 - `sleepypi_forecast_errors_<provider>` — cumulative fetch failures per provider,
   persisted across restarts so a failing source can be alerted on.
 
+## RTC ownership
+
+The hat's firmware is the sole owner of its PCF8523 RTC, which it uses to wake
+the Pi. Don't bind the Linux `rtc-pcf8523` driver or write the RTC from the
+host; the daemon keeps the system clock and the RTC in sync over serial. See
+[docs/rtc.md](docs/rtc.md) for host setup and the `--rtc-*` options.
+
 ## Running the tests
 
-Tests and lint run inside Docker:
+Formatting (black), lint (pylint), tests with coverage (pytest) and pysayme all
+run inside Docker:
 
 ```
 docker build --target test .

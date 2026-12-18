@@ -6,3 +6,6 @@ sleepypi
 *.service
 LICENSE
 README.md
+.cache
+**/.coverage
+**/.pytest_cache

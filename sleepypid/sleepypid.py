@@ -27,6 +27,10 @@ MEAN_V = "mean1mSupplyVoltage"
 MEAN_C = "mean1mRpiCurrent"
 SHUTDOWN_TIMEOUT = 60
 PROMETHEUS_PREFIX = "sleepypi_"
+# An RTC reading before this epoch has lost its time (battery or oscillator).
+MIN_VALID_UNIXTIME = 1700000000
+RTC_SYSFS = "/sys/class/rtc"
+RTC_KERNEL_DRIVER = "pcf8523"
 prometheus_prefix = PROMETHEUS_PREFIX
 prometheus_gauges = {}
 
@@ -186,7 +190,7 @@ def send_command(command, args):
         response_bytes = b""
         while True:
             serial_byte = pserial.read()
-            if len(serial_byte) == 0 or serial_byte in (b"\r", "b\n"):
+            if len(serial_byte) == 0 or serial_byte in (b"\r", b"\n"):
                 break
             response_bytes += serial_byte
     except serial.serialutil.SerialException as err:
@@ -640,14 +644,136 @@ def forecast_enabled(args):
     )
 
 
+def ntp_synchronized(runner=subprocess.run):
+    """True iff systemd reports the system clock as NTP synchronized."""
+    try:
+        result = runner(
+            ["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+    return result.returncode == 0 and result.stdout.strip() == "yes"
+
+
+def kernel_rtc_bound(sysfs=RTC_SYSFS):
+    """True if the kernel has bound its PCF8523 driver to the hat's RTC."""
+    try:
+        entries = sorted(os.listdir(sysfs))
+    except OSError:
+        return False
+    for entry in entries:
+        if not entry.startswith("rtc"):
+            continue
+        try:
+            with open(os.path.join(sysfs, entry, "name"), encoding="utf-8") as name:
+                if RTC_KERNEL_DRIVER in name.read():
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def step_clock(unixtime):
+    """Step the system clock (CLOCK_REALTIME) to unixtime."""
+    time.clock_settime(time.CLOCK_REALTIME, float(unixtime))
+
+
+def rtc_command(command, args, sender):
+    """Send an RTC command; return its response, or None on any failure."""
+    try:
+        summary, command_error = sender(command, args)
+    except SerialException:
+        return None
+    response = (summary or {}).get("response", {})
+    if command_error or command_error is None or "unixtime" not in response:
+        return None
+    return response
+
+
+def sync_rtc(
+    args,
+    now=None,
+    synced=None,
+    sender=send_command,
+    set_clock=step_clock,
+    sysfs=RTC_SYSFS,
+):
+    """Reconcile the system clock and the hat's RTC, which the firmware owns.
+
+    With NTP synchronized the system clock is the reference, and a drifted RTC
+    is set over serial (the firmware re-arms any pending alarm). Without NTP the
+    RTC restores the system clock, forward only: the clock already carries the
+    last saved time, so an RTC behind it is the one that is wrong.
+    """
+    kernel_bound = kernel_rtc_bound(sysfs)
+    if kernel_bound:
+        print(
+            "warning: kernel rtc-%s driver is bound and can cancel the hat's "
+            "wake alarm; see docs/rtc.md" % RTC_KERNEL_DRIVER,
+            file=sys.stderr,
+        )
+    response = rtc_command({"command": "gettime"}, args, sender)
+    if response is None:
+        status = {"rtc_sync_ok": 0}
+        log_json(args.log, dict(status), args.prometheus)
+        return status
+    if now is None:
+        now = time.time()
+    if synced is None:
+        synced = ntp_synchronized()
+    rtc_unixtime = response["unixtime"]
+    offset = rtc_unixtime - now
+    status = {
+        "rtc_sync_ok": 1,
+        "rtc_offset_seconds": offset,
+        "ntp_synced": int(synced),
+        "rtc_set": 0,
+        "clock_stepped": 0,
+        "rtc_kernel_driver": int(kernel_bound),
+    }
+    if synced:
+        if abs(offset) > args.rtc_max_drift:
+            settime = {"command": "settime", "unixtime": int(round(now))}
+            status["rtc_set"] = int(rtc_command(settime, args, sender) is not None)
+    elif (
+        response.get("rtcRunning")
+        and rtc_unixtime > MIN_VALID_UNIXTIME
+        and offset > args.rtc_max_drift
+    ):
+        try:
+            set_clock(rtc_unixtime)
+            status["clock_stepped"] = 1
+        except OSError:
+            pass
+    log_json(args.log, dict(status), args.prometheus)
+    return status
+
+
 def call_script(script, timeout=SHUTDOWN_TIMEOUT):
     """Call an external script with a timeout."""
     return subprocess.call(["timeout", str(timeout), script])
 
 
+def safe_sync_rtc(args):
+    """sync_rtc that never raises into the event loop."""
+    try:
+        return sync_rtc(args)
+    except (OSError, ValueError, KeyError, TypeError) as err:
+        print("rtc sync failed: %s" % err, file=sys.stderr)
+        return None
+
+
 def loop(args):
     """Event loop."""
 
+    next_rtc_sync = 0
+    if args.rtc_sync:
+        safe_sync_rtc(args)
+        next_rtc_sync = time.time() + args.rtc_sync_interval_mins * 60
     sample_count = 0
     window_stats = defaultdict(list)
     window_diffs = {}
@@ -662,8 +788,10 @@ def loop(args):
     # fail awake: an unknown charge state must never strand the node asleep.
     charging = True
 
-    # TODO: sync sleepypi rtc with settime/hwclock -w if out of sync
     while True:
+        if args.rtc_sync and time.time() >= next_rtc_sync:
+            safe_sync_rtc(args)
+            next_rtc_sync = time.time() + args.rtc_sync_interval_mins * 60
         if forecast_enabled(args) and time.time() >= next_forecast:
             forecast_factor, forecast_telemetry = update_forecast(args)
             next_forecast = time.time() + args.forecast_refresh_hours * 3600
@@ -734,7 +862,8 @@ def loop(args):
         time.sleep(args.polltime)
 
 
-def parse_args():
+def parse_args(argv=None):
+    """Parse command line arguments (sys.argv when argv is None)."""
     DEFAULT_POLL_TIME = int(60)
     DEFAULT_WINDOW_SAMPLES = int(15 * DEFAULT_POLL_TIME / 60)  # 15m
     parser = argparse.ArgumentParser(description="sleepypi hat manager")
@@ -958,7 +1087,27 @@ def parse_args():
     parser.add_argument("--prometheus", dest="prometheus", action="store_true")
     parser.add_argument("--no-prometheus", dest="prometheus", action="store_false")
     parser.set_defaults(prometheus=True)
-    main_args = parser.parse_args()
+    parser.add_argument(
+        "--rtc-sync",
+        dest="rtc_sync",
+        action="store_true",
+        help="sync the system clock and the hat's RTC over serial",
+    )
+    parser.add_argument("--no-rtc-sync", dest="rtc_sync", action="store_false")
+    parser.set_defaults(rtc_sync=True)
+    parser.add_argument(
+        "--rtc-max-drift",
+        default=2.0,
+        type=float,
+        help="seconds of RTC/system clock offset tolerated before correcting",
+    )
+    parser.add_argument(
+        "--rtc-sync-interval-mins",
+        default=60.0,
+        type=float,
+        help="minutes between RTC syncs",
+    )
+    main_args = parser.parse_args(argv)
     assert main_args.shutdownvoltage > main_args.deepsleepvoltage
     assert main_args.fullvoltage > main_args.shutdownvoltage
     assert main_args.soc_sleep_gamma > 0
@@ -983,6 +1132,7 @@ def parse_args():
 
 
 def override_args(main_args):
+    """Override parsed arguments from the --argjson file, if any."""
     if main_args.argjson:
         with open(main_args.argjson, encoding="utf-8") as f:
             argjson = json.loads(f.read())
@@ -992,9 +1142,10 @@ def override_args(main_args):
     return main_args
 
 
-if __name__ == "__main__":
-    main_args = parse_args()
-    main_args = override_args(main_args)
+def main(argv=None):
+    """Parse arguments, configure the hat and run the event loop."""
+    global prometheus_prefix  # pylint: disable=global-statement
+    main_args = override_args(parse_args(argv))
     if main_args.prometheus:
         prometheus_prefix = main_args.prometheus_prefix
         start_http_server(main_args.prometheus_port)
@@ -1002,3 +1153,7 @@ if __name__ == "__main__":
         call_script(main_args.startscript)
     configure_sleepypi(main_args)
     loop(main_args)
+
+
+if __name__ == "__main__":
+    main()

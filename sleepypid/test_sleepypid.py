@@ -1,15 +1,36 @@
 #!/usr/bin/python3
 
+import contextlib
 import datetime
+import io
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from collections import namedtuple
 from types import SimpleNamespace
+from unittest import mock
+import serial
 from prometheus_client import REGISTRY
 import sleepypid
 from sleepypid import (
+    MIN_VALID_UNIXTIME,
+    SerialException,
+    configure_sleepypi,
+    fetch_forecast,
+    forecast_request,
+    get_temp,
+    kernel_rtc_bound,
+    log_json,
+    loop,
+    main,
+    ntp_synchronized,
+    record_forecast_error,
+    safe_sync_rtc,
+    send_command,
+    step_clock,
+    sync_rtc,
     get_uptime,
     mean_diff,
     sleep_duty_seconds,
@@ -348,7 +369,7 @@ class SleepyidTestCase(unittest.TestCase):
         self.assertIsNone(REGISTRY.get_sample_value("sleepypi_legacyBareMetric"))
 
     def test_prometheus_prefix_arg(self):
-        args = parse_args()
+        args = parse_args([])
         self.assertEqual("sleepypi_", args.prometheus_prefix)
 
     def test_mean_diff(self):
@@ -391,7 +412,7 @@ class SleepyidTestCase(unittest.TestCase):
         self.assertGreater(bent, linear)
 
     def test_soc_sleep_gamma_arg(self):
-        self.assertEqual(1.0, parse_args().soc_sleep_gamma)
+        self.assertEqual(1.0, parse_args([]).soc_sleep_gamma)
 
     def test_ocv_curves_wellformed(self):
         for chemistry, curve in OCV_CURVES.items():
@@ -506,7 +527,7 @@ class SleepyidTestCase(unittest.TestCase):
         self.assertAlmostEqual(base, policy_duty(64.5, args, (1.0, 1.0)), places=5)
 
     def test_charge_args_default_neutral(self):
-        args = parse_args()
+        args = parse_args([])
         self.assertEqual("linear", args.battery_chemistry)
         self.assertEqual(1.0, args.not_charging_duty_scale)
         self.assertEqual(1.0, args.winter_duty_scale)
@@ -519,11 +540,684 @@ class SleepyidTestCase(unittest.TestCase):
                 argsjson_txt = json.dumps({"shutdowncurrent": 123})
                 f.write(argsjson_txt)
 
-            main_args = parse_args()
+            main_args = parse_args([])
             self.assertNotEqual(main_args.shutdowncurrent, 123)
             main_args.argjson = argjson_file
             main_args = override_args(main_args)
             self.assertEqual(main_args.shutdowncurrent, 123)
+
+
+RTC_NOW = 1750000000.0
+
+
+def read_log(path):
+    """Parse every JSON line of a daemon log file."""
+    with open(path, encoding="utf-8") as log:
+        return [json.loads(line) for line in log]
+
+
+class FakeSender:
+    """Stand-in for send_command, replying per command name.
+
+    Summaries carry cputempc as send_command's do, because log_json adds it.
+    """
+
+    def __init__(self, replies):
+        self.replies = replies
+        self.commands = []
+
+    def __call__(self, command, _args):
+        self.commands.append(command)
+        reply = self.replies[command["command"]]
+        if isinstance(reply, Exception):
+            raise reply
+        if isinstance(reply, tuple):
+            return reply
+        summary = {"command": command, "response": reply, "cputempc": 42.0}
+        return (summary, reply.get("error"))
+
+
+def gettime(unixtime, running=True, error=""):
+    """A firmware gettime response."""
+    return {
+        "command": "gettime",
+        "unixtime": unixtime,
+        "rtcBatteryLow": False,
+        "rtcRunning": running,
+        "error": error,
+    }
+
+
+class LoggingTestCase(unittest.TestCase):
+    """Base for tests whose code under test writes the daemon log."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
+        self.addCleanup(self.tmp.cleanup)
+        self.log = os.path.join(self.tmp.name, "sleepypid.log")
+        patcher = mock.patch.object(sleepypid, "get_temp", return_value=42.0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def daemon_args(self, *extra):
+        """Parsed daemon args with every persistent path in the temp dir."""
+        return parse_args(
+            [
+                "--log",
+                self.log,
+                "--no-prometheus",
+                "--voltage-history",
+                os.path.join(self.tmp.name, "voltage.json"),
+                "--forecast-cache",
+                os.path.join(self.tmp.name, "forecast.json"),
+            ]
+            + list(extra)
+        )
+
+
+class NtpSynchronizedTestCase(unittest.TestCase):
+    """ntp_synchronized"""
+
+    @staticmethod
+    def runner(stdout, returncode=0):
+        calls = []
+
+        def run(cmd, **_kwargs):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, returncode, stdout=stdout)
+
+        return run, calls
+
+    def test_yes_is_synchronized(self):
+        run, calls = self.runner("yes\n")
+        self.assertTrue(ntp_synchronized(runner=run))
+        self.assertEqual(
+            [["timedatectl", "show", "-p", "NTPSynchronized", "--value"]], calls
+        )
+
+    def test_no_is_not_synchronized(self):
+        self.assertFalse(ntp_synchronized(runner=self.runner("no\n")[0]))
+
+    def test_nonzero_rc_is_not_synchronized(self):
+        self.assertFalse(ntp_synchronized(runner=self.runner("yes\n", 1)[0]))
+
+    def test_exceptions_are_not_synchronized(self):
+        for exc in (
+            FileNotFoundError("timedatectl"),
+            subprocess.TimeoutExpired("timedatectl", 10),
+        ):
+
+            def run(*_args, exc=exc, **_kwargs):
+                raise exc
+
+            self.assertFalse(ntp_synchronized(runner=run))
+
+
+class KernelRtcBoundTestCase(unittest.TestCase):
+    """kernel_rtc_bound"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
+        self.addCleanup(self.tmp.cleanup)
+
+    def rtc(self, entry, name=None):
+        os.makedirs(os.path.join(self.tmp.name, entry))
+        if name is not None:
+            with open(
+                os.path.join(self.tmp.name, entry, "name"), "w", encoding="utf-8"
+            ) as name_file:
+                name_file.write(name)
+
+    def test_missing_sysfs(self):
+        self.assertFalse(kernel_rtc_bound(os.path.join(self.tmp.name, "absent")))
+
+    def test_empty_sysfs(self):
+        self.assertFalse(kernel_rtc_bound(self.tmp.name))
+
+    def test_pcf8523_bound(self):
+        self.rtc("rtc0", "rtc-pcf8523 1-0068\n")
+        self.assertTrue(kernel_rtc_bound(self.tmp.name))
+
+    def test_other_rtc_not_bound(self):
+        self.rtc("rtc0", "rtc-ds1307 1-0068\n")
+        self.assertFalse(kernel_rtc_bound(self.tmp.name))
+
+    def test_skips_unreadable_and_non_rtc_entries(self):
+        self.rtc("rtc0")
+        self.rtc("power", "rtc-pcf8523 1-0068\n")
+        self.assertFalse(kernel_rtc_bound(self.tmp.name))
+        self.rtc("rtc1", "rtc-pcf8523 1-0068\n")
+        self.assertTrue(kernel_rtc_bound(self.tmp.name))
+
+
+class StepClockTestCase(unittest.TestCase):
+    """step_clock"""
+
+    def test_steps_realtime(self):
+        with mock.patch.object(sleepypid.time, "clock_settime") as settime:
+            step_clock(RTC_NOW)
+        settime.assert_called_once_with(sleepypid.time.CLOCK_REALTIME, RTC_NOW)
+
+
+class SyncRtcTestCase(LoggingTestCase):
+    """sync_rtc"""
+
+    def setUp(self):
+        super().setUp()
+        self.sysfs = os.path.join(self.tmp.name, "rtc")
+        self.stepped = []
+
+    def set_clock(self, unixtime):
+        self.stepped.append(unixtime)
+
+    def sync(self, sender, synced, now=RTC_NOW, **kwargs):
+        args = self.daemon_args("--rtc-max-drift", "2")
+        kwargs.setdefault("set_clock", self.set_clock)
+        return sync_rtc(
+            args, now=now, synced=synced, sender=sender, sysfs=self.sysfs, **kwargs
+        )
+
+    def test_serial_failure(self):
+        sender = FakeSender({"gettime": SerialException()})
+        self.assertEqual({"rtc_sync_ok": 0}, self.sync(sender, True))
+        self.assertEqual(0, read_log(self.log)[-1]["rtc_sync_ok"])
+
+    def test_firmware_error(self):
+        sender = FakeSender({"gettime": gettime(RTC_NOW, error="bad")})
+        self.assertEqual({"rtc_sync_ok": 0}, self.sync(sender, True))
+
+    def test_no_response(self):
+        sender = FakeSender({"gettime": ({"response": {}}, None)})
+        self.assertEqual({"rtc_sync_ok": 0}, self.sync(sender, True))
+
+    def test_synced_within_drift_leaves_rtc(self):
+        sender = FakeSender({"gettime": gettime(int(RTC_NOW) + 1)})
+        status = self.sync(sender, True)
+        self.assertEqual(
+            {
+                "rtc_sync_ok": 1,
+                "rtc_offset_seconds": 1.0,
+                "ntp_synced": 1,
+                "rtc_set": 0,
+                "clock_stepped": 0,
+                "rtc_kernel_driver": 0,
+            },
+            status,
+        )
+        self.assertEqual(["gettime"], [c["command"] for c in sender.commands])
+        self.assertEqual(1.0, read_log(self.log)[-1]["rtc_offset_seconds"])
+
+    def test_synced_drift_sets_rtc_either_direction(self):
+        for rtc in (RTC_NOW - 30, RTC_NOW + 30):
+            sender = FakeSender(
+                {"gettime": gettime(int(rtc)), "settime": gettime(int(RTC_NOW))}
+            )
+            status = self.sync(sender, True, now=RTC_NOW + 0.6)
+            self.assertEqual(1, status["rtc_set"])
+            self.assertEqual(
+                {"command": "settime", "unixtime": int(RTC_NOW) + 1},
+                sender.commands[-1],
+            )
+            self.assertEqual([], self.stepped)
+
+    def test_synced_settime_failure(self):
+        for reply in (gettime(int(RTC_NOW), error="invalid"), SerialException()):
+            sender = FakeSender(
+                {"gettime": gettime(int(RTC_NOW) - 30), "settime": reply}
+            )
+            status = self.sync(sender, True)
+            self.assertEqual(1, status["rtc_sync_ok"])
+            self.assertEqual(0, status["rtc_set"])
+
+    def test_unsynced_steps_clock_forward_to_rtc(self):
+        rtc = int(RTC_NOW) + 3600
+        status = self.sync(FakeSender({"gettime": gettime(rtc)}), False)
+        self.assertEqual([rtc], self.stepped)
+        self.assertEqual(1, status["clock_stepped"])
+        self.assertEqual(0, status["ntp_synced"])
+        self.assertEqual(0, status["rtc_set"])
+
+    def test_unsynced_never_steps_backward(self):
+        status = self.sync(FakeSender({"gettime": gettime(int(RTC_NOW) - 3600)}), False)
+        self.assertEqual([], self.stepped)
+        self.assertEqual(0, status["clock_stepped"])
+
+    def test_unsynced_within_drift_not_stepped(self):
+        self.sync(FakeSender({"gettime": gettime(int(RTC_NOW) + 1)}), False)
+        self.assertEqual([], self.stepped)
+
+    def test_unsynced_untrusted_rtc_not_stepped(self):
+        stopped = gettime(int(RTC_NOW) + 3600, running=False)
+        self.sync(FakeSender({"gettime": stopped}), False)
+        lost = gettime(MIN_VALID_UNIXTIME - 1)
+        self.sync(FakeSender({"gettime": lost}), False, now=MIN_VALID_UNIXTIME - 3600)
+        self.assertEqual([], self.stepped)
+
+    def test_unsynced_step_not_permitted(self):
+        def deny(_unixtime):
+            raise PermissionError("CAP_SYS_TIME")
+
+        status = self.sync(
+            FakeSender({"gettime": gettime(int(RTC_NOW) + 3600)}),
+            False,
+            set_clock=deny,
+        )
+        self.assertEqual(0, status["clock_stepped"])
+        self.assertEqual(1, status["rtc_sync_ok"])
+
+    def test_kernel_driver_bound_warns(self):
+        os.makedirs(os.path.join(self.sysfs, "rtc0"))
+        with open(
+            os.path.join(self.sysfs, "rtc0", "name"), "w", encoding="utf-8"
+        ) as name:
+            name.write("rtc-pcf8523 1-0068\n")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            status = self.sync(FakeSender({"gettime": gettime(int(RTC_NOW))}), True)
+        self.assertEqual(1, status["rtc_kernel_driver"])
+        self.assertIn("docs/rtc.md", stderr.getvalue())
+        self.assertEqual(1, stderr.getvalue().count("\n"))
+
+    def test_defaults_query_clock_and_ntp(self):
+        sender = FakeSender({"gettime": gettime(int(RTC_NOW) + 100)})
+        with mock.patch.object(
+            sleepypid, "ntp_synchronized", return_value=False
+        ), mock.patch.object(sleepypid.time, "time", return_value=RTC_NOW):
+            status = self.sync(sender, None, now=None)
+        self.assertEqual(0, status["ntp_synced"])
+        self.assertEqual(100.0, status["rtc_offset_seconds"])
+        self.assertEqual([int(RTC_NOW) + 100], self.stepped)
+
+    def test_prometheus_names(self):
+        log_prometheus(True, {"rtc_offset_seconds": -3.5, "rtc_sync_ok": 1})
+        self.assertEqual(-3.5, REGISTRY.get_sample_value("sleepypi_rtc_offset_seconds"))
+        self.assertEqual(1, REGISTRY.get_sample_value("sleepypi_rtc_sync_ok"))
+
+    def test_safe_sync_rtc_contains_errors(self):
+        args = self.daemon_args()
+        with mock.patch.object(sleepypid, "sync_rtc", side_effect=OSError("log")):
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertIsNone(safe_sync_rtc(args))
+        with mock.patch.object(sleepypid, "sync_rtc", return_value={"rtc_sync_ok": 1}):
+            self.assertEqual({"rtc_sync_ok": 1}, safe_sync_rtc(args))
+
+    def test_rtc_args(self):
+        args = parse_args([])
+        self.assertTrue(args.rtc_sync)
+        self.assertEqual(2.0, args.rtc_max_drift)
+        self.assertEqual(60.0, args.rtc_sync_interval_mins)
+        args = parse_args(
+            ["--no-rtc-sync", "--rtc-max-drift", "0.5", "--rtc-sync-interval-mins", "5"]
+        )
+        self.assertFalse(args.rtc_sync)
+        self.assertEqual(0.5, args.rtc_max_drift)
+        self.assertEqual(5.0, args.rtc_sync_interval_mins)
+
+
+class FakeSerial:
+    """pyserial stand-in replying with one byte per read()."""
+
+    instances = []
+
+    def __init__(self, reply=b"", **kwargs):
+        self.kwargs = kwargs
+        self.written = b""
+        self.pending = [reply[i : i + 1] for i in range(len(reply))]
+        FakeSerial.instances.append(self)
+
+    def write(self, data):
+        self.written += data
+
+    def read(self):
+        return self.pending.pop(0) if self.pending else b""
+
+
+class SendCommandTestCase(LoggingTestCase):
+    """send_command"""
+
+    def send(self, reply):
+        FakeSerial.instances = []
+        args = self.daemon_args("--port", "/dev/null", "--timeout", "3")
+        with mock.patch.object(
+            sleepypid.serial,
+            "Serial",
+            side_effect=lambda **kw: FakeSerial(reply, **kw),
+        ):
+            return send_command({"command": "gettime"}, args)
+
+    def test_round_trip(self):
+        summary, error = self.send(
+            b'{"command": "gettime", "unixtime": 5, "error": ""}\rtrailing'
+        )
+        self.assertEqual("", error)
+        self.assertEqual(5, summary["response"]["unixtime"])
+        self.assertEqual({"command": "gettime"}, summary["command"])
+        port = FakeSerial.instances[0]
+        self.assertEqual(b'{"command": "gettime"}\r', port.written)
+        self.assertEqual(
+            {"port": "/dev/null", "baudrate": 9600, "timeout": 3, "write_timeout": 3},
+            port.kwargs,
+        )
+        self.assertEqual([b"t"], port.pending[:1])
+        self.assertEqual(5, read_log(self.log)[-1]["response"]["unixtime"])
+
+    def test_no_reply(self):
+        summary, error = self.send(b"")
+        self.assertIsNone(error)
+        self.assertEqual({}, summary["response"])
+
+    def test_serial_error(self):
+        args = self.daemon_args()
+        with mock.patch.object(
+            sleepypid.serial,
+            "Serial",
+            side_effect=serial.serialutil.SerialException("gone"),
+        ):
+            with self.assertRaises(SerialException):
+                send_command({"command": "gettime"}, args)
+
+
+class ConfigureTestCase(unittest.TestCase):
+    """configure_sleepypi"""
+
+    ARGS = SimpleNamespace(
+        deepsleepvoltage=24.0,
+        shutdownvoltage=24.3,
+        overrideenabled=0,
+        shutdowncurrent=600,
+    )
+    MATCHING = {
+        "shutdownVoltage": 24.0,
+        "startupVoltage": 24.3,
+        "snoozeTimeout": sleepypid.SHUTDOWN_TIMEOUT * 2,
+        "overrideEnabled": 0,
+        "shutdownRpiCurrent": 600,
+        "error": "",
+    }
+
+    def configure(self, getconfig, setconfig=None):
+        sender = FakeSender({"getconfig": getconfig, "setconfig": setconfig or {}})
+        with mock.patch.object(sleepypid, "send_command", sender):
+            with contextlib.redirect_stdout(io.StringIO()):
+                configure_sleepypi(self.ARGS)
+        return sender.commands
+
+    def test_getconfig_failure_exits(self):
+        for reply in ({"error": "bad"}, ({"response": {}}, None)):
+            with self.assertRaises(SystemExit):
+                self.configure(reply)
+
+    def test_matching_config_unchanged(self):
+        self.assertEqual([{"command": "getconfig"}], self.configure(self.MATCHING))
+
+    def test_differing_config_set_per_key(self):
+        stale = dict(self.MATCHING, shutdownRpiCurrent=250)
+        commands = self.configure(stale, {"error": ""})
+        self.assertEqual(6, len(commands))
+        self.assertIn({"command": "setconfig", "shutdownRpiCurrent": 600}, commands)
+
+    def test_setconfig_failure_exits(self):
+        stale = dict(self.MATCHING, overrideEnabled=1)
+        with self.assertRaises(SystemExit):
+            self.configure(stale, {"error": "bad"})
+
+
+class LogJsonTestCase(LoggingTestCase):
+    """log_json and get_temp"""
+
+    def test_file_log_appends_context(self):
+        log_json(self.log, {"soc": 1}, False)
+        log_json(self.log, {"soc": 2}, False)
+        lines = read_log(self.log)
+        self.assertEqual([1, 2], [line["soc"] for line in lines])
+        for key in ("timestamp", "utctimestamp", "loadavg", "uptime"):
+            self.assertIn(key, lines[0])
+        self.assertEqual(42.0, lines[0]["cputempc"])
+
+    def test_directory_log_writes_per_record(self):
+        log_json(self.tmp.name, {"soc": 3}, False)
+        subdirs = [d for d in os.listdir(self.tmp.name) if d.startswith(os.uname()[1])]
+        self.assertEqual(1, len(subdirs))
+        files = os.listdir(os.path.join(self.tmp.name, subdirs[0]))
+        self.assertEqual(1, len(files))
+        self.assertTrue(files[0].startswith("sleepypi."))
+        record = read_log(os.path.join(self.tmp.name, subdirs[0], files[0]))
+        self.assertEqual(3, record[0]["soc"])
+
+    def test_get_temp_millidegrees(self):
+        with mock.patch("builtins.open", mock.mock_open(read_data="51234\n")):
+            self.assertEqual(51.234, get_temp())
+
+
+class ForecastIoTestCase(unittest.TestCase):
+    """forecast_request, fetch_forecast and error persistence"""
+
+    def args(self, provider, **kwargs):
+        base = {
+            "forecast_provider": provider,
+            "forecast_url": "",
+            "latitude": -41.1,
+            "longitude": 174.8,
+            "forecast_days": 3,
+            "forecast_key": "k",
+            "forecast_timeout": 7,
+        }
+        base.update(kwargs)
+        return SimpleNamespace(**base)
+
+    def test_open_meteo_request(self):
+        url, headers, body = forecast_request(self.args("open-meteo"))
+        self.assertTrue(url.startswith("https://api.open-meteo.com/v1/forecast?"))
+        self.assertIn("latitude=-41.1", url)
+        self.assertIn("forecast_days=3", url)
+        self.assertEqual(({}, None), (headers, body))
+        url, _, _ = forecast_request(
+            self.args("open-meteo", forecast_url="http://local")
+        )
+        self.assertTrue(url.startswith("http://local?"))
+
+    def test_metservice_request(self):
+        url, headers, body = forecast_request(self.args("metservice"))
+        self.assertEqual("https://forecast-v2.metoceanapi.com/point/time", url)
+        self.assertEqual("k", headers["x-api-key"])
+        payload = json.loads(body)
+        self.assertEqual([{"lon": 174.8, "lat": -41.1}], payload["points"])
+        self.assertEqual(72, payload["time"]["repeat"])
+
+    def test_unknown_provider(self):
+        with self.assertRaises(ValueError):
+            forecast_request(self.args("none"))
+
+    def fetch(self, provider):
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = b'{"daily": {}}'
+        with mock.patch.object(
+            sleepypid.urllib.request, "urlopen", return_value=response
+        ) as urlopen:
+            payload = fetch_forecast(self.args(provider))
+        request = urlopen.call_args[0][0]
+        self.assertEqual(7, urlopen.call_args[1]["timeout"])
+        return payload, request
+
+    def test_fetch_get_and_post(self):
+        payload, request = self.fetch("open-meteo")
+        self.assertEqual({"daily": {}}, payload)
+        self.assertEqual("GET", request.get_method())
+        _, request = self.fetch("metservice")
+        self.assertEqual("POST", request.get_method())
+
+    def test_update_forecast_error_without_cache(self):
+        with tempfile.TemporaryDirectory() as test_dir:
+            args = SimpleNamespace(
+                forecast_cache=os.path.join(test_dir, "sub", "forecast.json"),
+                forecast_refresh_hours=6.0,
+                forecast_max_age_hours=48.0,
+                forecast_provider="metservice",
+                latitude=-41.1,
+                longitude=174.8,
+            )
+
+            def boom(_args):
+                raise ValueError("bad payload")
+
+            factor, status = update_forecast(args, now=RTC_NOW, fetcher=boom)
+            self.assertEqual(1.0, factor)
+            self.assertEqual(-1.0, status["forecast_age_seconds"])
+            self.assertEqual(1, status["forecast_errors_metservice"])
+            with open(args.forecast_cache, encoding="utf-8") as cache:
+                self.assertNotIn("factor", json.loads(cache.read()))
+
+    def test_record_forecast_error_unwritable_cache(self):
+        with tempfile.NamedTemporaryFile() as not_a_dir:
+            args = SimpleNamespace(
+                forecast_cache=os.path.join(not_a_dir.name, "forecast.json"),
+                forecast_provider="open-meteo",
+            )
+            cache = record_forecast_error(args, {"ts": 1, "errors": {"open-meteo": 2}})
+        self.assertEqual(3, cache["errors"]["open-meteo"])
+
+
+class StopLoop(Exception):
+    """Raised by the patched sleep to leave the event loop."""
+
+
+class LoopTestCase(LoggingTestCase):
+    """loop and main"""
+
+    def sensors(self, volts):
+        return {
+            "command": "sensors",
+            "error": "",
+            sleepypid.MEAN_V: volts,
+            sleepypid.MEAN_C: 300,
+        }
+
+    def run_loop(self, args, sender, iterations, **patches):
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) >= iterations:
+                raise StopLoop
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(sleepypid, "send_command", sender))
+            stack.enter_context(mock.patch.object(sleepypid.time, "sleep", sleep))
+            mocks = {
+                name: stack.enter_context(mock.patch.object(sleepypid, name, **kw))
+                for name, kw in patches.items()
+            }
+            try:
+                loop(args)
+            except StopLoop:
+                pass
+        return sleeps, mocks
+
+    def test_low_battery_snoozes_and_exits(self):
+        args = self.daemon_args(
+            "--no-rtc-sync",
+            "--window_samples",
+            "2",
+            "--sleepscript",
+            "/bin/true",
+            "--maxsleepmins",
+            "120",
+        )
+        sender = FakeSender({"sensors": self.sensors(12.0), "snooze": {"error": ""}})
+        with mock.patch.object(sleepypid, "call_script") as script:
+            with self.assertRaises(SystemExit) as exited:
+                self.run_loop(args, sender, 10)
+        self.assertEqual(0, exited.exception.code)
+        self.assertEqual({"command": "snooze", "duration": 120}, sender.commands[-1])
+        script.assert_called_once_with("/bin/true")
+        window = [line for line in read_log(self.log) if "soc" in line][-1]
+        self.assertEqual(0, window["soc"])
+        with open(args.voltage_history, encoding="utf-8") as history:
+            self.assertEqual(2, len(json.loads(history.read())))
+
+    def test_full_battery_stays_awake_with_forecast(self):
+        args = self.daemon_args(
+            "--no-rtc-sync",
+            "--window_samples",
+            "2",
+            "--sleepscript",
+            "/bin/true",
+            "--forecast-duty-scale",
+            "0.5",
+        )
+        sender = FakeSender({"sensors": self.sensors(14.0)})
+        sleeps, mocks = self.run_loop(
+            args,
+            sender,
+            4,
+            update_forecast={"return_value": (1.0, {"forecast_fetch_ok": 1})},
+        )
+        self.assertEqual([args.polltime] * 4, sleeps)
+        self.assertEqual(1, mocks["update_forecast"].call_count)
+        self.assertEqual(["sensors"] * 4, [c["command"] for c in sender.commands])
+        windows = [line for line in read_log(self.log) if "soc" in line]
+        self.assertEqual(3, len(windows))
+        self.assertEqual(1, windows[-1]["forecast_fetch_ok"])
+
+    def test_serial_errors_keep_polling(self):
+        args = self.daemon_args("--no-rtc-sync")
+        sender = FakeSender({"sensors": SerialException()})
+        sleeps, _ = self.run_loop(args, sender, 3)
+        self.assertEqual(3, len(sleeps))
+
+    def test_rtc_synced_at_start_and_each_interval(self):
+        args = self.daemon_args("--rtc-sync-interval-mins", "0")
+        sender = FakeSender({"sensors": ({"response": {}}, None)})
+        _, mocks = self.run_loop(args, sender, 3, sync_rtc={"return_value": {}})
+        self.assertEqual(4, mocks["sync_rtc"].call_count)
+        args = self.daemon_args()
+        _, mocks = self.run_loop(args, sender, 3, sync_rtc={"return_value": {}})
+        self.assertEqual(1, mocks["sync_rtc"].call_count)
+
+    def test_rtc_sync_failure_does_not_stop_loop(self):
+        args = self.daemon_args("--rtc-sync-interval-mins", "0")
+        sender = FakeSender({"sensors": ({"response": {}}, None)})
+        with contextlib.redirect_stderr(io.StringIO()):
+            sleeps, _ = self.run_loop(
+                args, sender, 2, sync_rtc={"side_effect": KeyError("unixtime")}
+            )
+        self.assertEqual(2, len(sleeps))
+
+    def test_main(self):
+        argv = ["--log", self.log, "--startscript", "/bin/true"]
+        original_prefix = sleepypid.prometheus_prefix
+        self.addCleanup(setattr, sleepypid, "prometheus_prefix", original_prefix)
+        with contextlib.ExitStack() as stack:
+            mocks = {
+                name: stack.enter_context(mock.patch.object(sleepypid, name))
+                for name in (
+                    "start_http_server",
+                    "call_script",
+                    "configure_sleepypi",
+                    "loop",
+                )
+            }
+            main(argv + ["--prometheus-prefix", "test_", "--prometheus-port", "9999"])
+            mocks["start_http_server"].assert_called_once_with(9999)
+            self.assertEqual("test_", sleepypid.prometheus_prefix)
+            mocks["call_script"].assert_called_once_with("/bin/true")
+            mocks["configure_sleepypi"].assert_called_once()
+            self.assertEqual(self.log, mocks["loop"].call_args[0][0].log)
+            main(["--log", self.log, "--no-prometheus"])
+            mocks["start_http_server"].assert_called_once()
+            mocks["call_script"].assert_called_once()
+            self.assertEqual(2, mocks["loop"].call_count)
+
+    def test_parse_args_rejects_inconsistent(self):
+        for argv in (
+            ["--deepsleepvoltage", "13", "--shutdownvoltage", "12"],
+            ["--battery-chemistry", "lifepo4"],
+            ["--winter-duty-scale", "0.5"],
+            ["--forecast-duty-scale", "0.5", "--forecast-provider", "metservice"],
+            ["--forecast-duty-scale", "2"],
+        ):
+            with self.assertRaises(AssertionError, msg=argv):
+                parse_args(argv)
 
 
 if __name__ == "__main__":
