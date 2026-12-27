@@ -1,5 +1,5 @@
 name: python-test
-on: [push, pull_request]
+on: [push, workflow_call]
 jobs:
   docker-test:
     runs-on: ubuntu-latest

@@ -32,3 +32,15 @@ jobs:
           clang-format --dry-run --Werror --style=LLVM sleepypi/sleepypi.ino
       - name: Compile Sketch
         run: PATH=~/bin:$PATH arduino-cli compile --fqbn arduino:avr:fio sleepypi/sleepypi.ino
+  python-test:
+    if: github.event_name == 'pull_request'
+    uses: ./.github/workflows/python-test.yml
+  ci:
+    if: always()
+    needs: [tests, python-test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
