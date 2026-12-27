@@ -1,6 +1,6 @@
 black
 pylint
-pysayme
+pysayme>=0.15
 pytest
 pytest-cov
 pytest-xdist
