@@ -1,0 +1,5 @@
+[tool.pysayme]
+roots = ["sleepypid"]
+requirements = "requirements.txt"
+strict-roots = true
+strict-reasons = true
