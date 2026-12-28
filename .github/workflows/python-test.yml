@@ -1,5 +1,8 @@
 name: python-test
-on: [push, workflow_call]
+on:
+  push:
+    branches: [main]
+  workflow_call:
 jobs:
   docker-test:
     runs-on: ubuntu-latest
