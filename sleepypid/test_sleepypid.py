@@ -395,6 +395,31 @@ class SleepyidTestCase(unittest.TestCase):
         self.assertGreater(pct10_sleep_time, pct50_sleep_time)
         self.assertGreater(pct50_sleep_time, pct75_sleep_time)
 
+    def test_bounded_sleep(self):
+        with mock.patch.object(
+            sleepypid.random, "random", side_effect=[0.25, 0.6, 0.8, 0.95, 0.99]
+        ):
+            self.assertEqual(
+                [0, 15, 30, 35], [sleep_duty_seconds(50, 15, 35) for _ in range(4)]
+            )
+            self.assertEqual(345, sleep_duty_seconds(0.01, 15, 345))
+
+    def test_sleep_argument_bounds(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            for argv in (
+                ["--minsleepmins", "1"],
+                ["--minsleepmins", "2.5"],
+                ["--maxsleepmins", "1440"],
+                ["--maxsleepmins", "14"],
+            ):
+                with self.assertRaises(SystemExit, msg=argv):
+                    parse_args(argv)
+            with tempfile.NamedTemporaryFile(mode="w") as conf:
+                json.dump({"maxsleepmins": 1440}, conf)
+                conf.flush()
+                with self.assertRaises(SystemExit):
+                    parse_args(["--argjson", conf.name])
+
     def test_soc_sleep_duty(self):
         # gamma 1.0 is the identity (original linear behaviour)
         self.assertEqual(50, soc_sleep_duty(50, 1.0))
@@ -636,7 +661,17 @@ class NtpSynchronizedTestCase(unittest.TestCase):
         )
 
     def test_no_is_not_synchronized(self):
-        self.assertFalse(ntp_synchronized(runner=self.runner("no\n")[0]))
+        for status in (0, 1):
+            runner = mock.Mock(
+                side_effect=[
+                    subprocess.CompletedProcess([], 0, stdout="no\n"),
+                    subprocess.CompletedProcess([], status),
+                ]
+            )
+            self.assertEqual(ntp_synchronized(runner), status == 0)
+            self.assertEqual(
+                runner.call_args.args[0], ["chronyc", "-n", "waitsync", "1"]
+            )
 
     def test_nonzero_rc_is_not_synchronized(self):
         self.assertFalse(ntp_synchronized(runner=self.runner("yes\n", 1)[0]))
@@ -711,6 +746,7 @@ class SyncRtcTestCase(LoggingTestCase):
         self.stepped.append(unixtime)
 
     def sync(self, sender, synced, now=RTC_NOW, **kwargs):
+        sender.replies.setdefault("getdiag", {"error": "unknown command"})
         args = self.daemon_args("--rtc-max-drift", "2")
         kwargs.setdefault("set_clock", self.set_clock)
         return sync_rtc(
@@ -719,16 +755,22 @@ class SyncRtcTestCase(LoggingTestCase):
 
     def test_serial_failure(self):
         sender = FakeSender({"gettime": SerialException()})
-        self.assertEqual({"rtc_sync_ok": 0}, self.sync(sender, True))
+        self.assertEqual(
+            {"rtc_sync_ok": 0, "firmware_diag_ok": 0}, self.sync(sender, True)
+        )
         self.assertEqual(0, read_log(self.log)[-1]["rtc_sync_ok"])
 
     def test_firmware_error(self):
         sender = FakeSender({"gettime": gettime(RTC_NOW, error="bad")})
-        self.assertEqual({"rtc_sync_ok": 0}, self.sync(sender, True))
+        self.assertEqual(
+            {"rtc_sync_ok": 0, "firmware_diag_ok": 0}, self.sync(sender, True)
+        )
 
     def test_no_response(self):
         sender = FakeSender({"gettime": ({"response": {}}, None)})
-        self.assertEqual({"rtc_sync_ok": 0}, self.sync(sender, True))
+        self.assertEqual(
+            {"rtc_sync_ok": 0, "firmware_diag_ok": 0}, self.sync(sender, True)
+        )
 
     def test_synced_within_drift_leaves_rtc(self):
         sender = FakeSender({"gettime": gettime(int(RTC_NOW) + 1)})
@@ -736,6 +778,10 @@ class SyncRtcTestCase(LoggingTestCase):
         self.assertEqual(
             {
                 "rtc_sync_ok": 1,
+                "firmware_diag_ok": 0,
+                "rtc_sync_timestamp_seconds": RTC_NOW,
+                "rtc_running": True,
+                "rtc_battery_low": False,
                 "rtc_offset_seconds": 1.0,
                 "ntp_synced": 1,
                 "rtc_set": 0,
@@ -744,8 +790,37 @@ class SyncRtcTestCase(LoggingTestCase):
             },
             status,
         )
-        self.assertEqual(["gettime"], [c["command"] for c in sender.commands])
+        self.assertEqual(
+            ["gettime", "getdiag"], [c["command"] for c in sender.commands]
+        )
         self.assertEqual(1.0, read_log(self.log)[-1]["rtc_offset_seconds"])
+
+    def test_diagnostics(self):
+        diag = dict(
+            command="getdiag",
+            version="2.0.0",
+            error="",
+            wakeReason=3,
+            requestedSeconds=300,
+            actualSeconds=420,
+            alarmFallbacks=4,
+            rtcErrors=1,
+            watchdogResets=2,
+            brownoutResets=0,
+            configValid=True,
+            resetCause=8,
+        )
+        status = self.sync(
+            FakeSender({"gettime": gettime(int(RTC_NOW)), "getdiag": diag}), True
+        )
+        self.assertEqual(1, status["firmware_diag_ok"])
+        self.assertEqual(420, status["last_sleep_actual_seconds"])
+        self.assertEqual(3, status["last_wake_reason"])
+        log_prometheus(True, status)
+        self.assertEqual(
+            1, REGISTRY.get_sample_value("sleepypi_firmware_info", {"version": "2.0.0"})
+        )
+        self.assertEqual(4, REGISTRY.get_sample_value("sleepypi_alarm_fallback_total"))
 
     def test_synced_drift_sets_rtc_either_direction(self):
         for rtc in (RTC_NOW - 30, RTC_NOW + 30):
@@ -813,7 +888,10 @@ class SyncRtcTestCase(LoggingTestCase):
             name.write("rtc-pcf8523 1-0068\n")
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
-            status = self.sync(FakeSender({"gettime": gettime(int(RTC_NOW))}), True)
+            status = self.sync(
+                FakeSender({"gettime": gettime(int(RTC_NOW) - 60)}), True
+            )
+        self.assertEqual(0, status["rtc_set"])
         self.assertEqual(1, status["rtc_kernel_driver"])
         self.assertIn("docs/rtc.md", stderr.getvalue())
         self.assertEqual(1, stderr.getvalue().count("\n"))
@@ -901,6 +979,11 @@ class SendCommandTestCase(LoggingTestCase):
         self.assertEqual([b"t"], port.pending[:1])
         self.assertEqual(5, read_log(self.log)[-1]["response"]["unixtime"])
 
+    def test_malformed_reply(self):
+        for reply in (b"{", b"[]", b"\xff"):
+            with self.assertRaises(SerialException):
+                self.send(reply)
+
     def test_no_reply(self):
         summary, error = self.send(b"")
         self.assertIsNone(error)
@@ -935,31 +1018,44 @@ class ConfigureTestCase(unittest.TestCase):
         "error": "",
     }
 
-    def configure(self, getconfig, setconfig=None):
-        sender = FakeSender({"getconfig": getconfig, "setconfig": setconfig or {}})
-        with mock.patch.object(sleepypid, "send_command", sender):
-            with contextlib.redirect_stdout(io.StringIO()):
-                configure_sleepypi(self.ARGS)
-        return sender.commands
+    def configure(self, initial, readback=None, error=""):
+        responses = [
+            dict(initial, command="getconfig"),
+            {"command": "setconfig", "error": error},
+            dict(readback or {}, command="getconfig"),
+        ]
+        with mock.patch.object(
+            sleepypid,
+            "send_command",
+            side_effect=[({"response": r}, r.get("error")) for r in responses],
+        ) as sender:
+            configure_sleepypi(self.ARGS)
+        return [call.args[0] for call in sender.call_args_list]
 
     def test_getconfig_failure_exits(self):
-        for reply in ({"error": "bad"}, ({"response": {}}, None)):
+        for reply in ({"error": "bad"}, {}):
             with self.assertRaises(SystemExit):
                 self.configure(reply)
 
     def test_matching_config_unchanged(self):
         self.assertEqual([{"command": "getconfig"}], self.configure(self.MATCHING))
 
-    def test_differing_config_set_per_key(self):
-        stale = dict(self.MATCHING, shutdownRpiCurrent=250)
-        commands = self.configure(stale, {"error": ""})
-        self.assertEqual(6, len(commands))
-        self.assertIn({"command": "setconfig", "shutdownRpiCurrent": 600}, commands)
+    def test_config_crosses_voltage_ranges_atomically(self):
+        stale = dict(self.MATCHING, shutdownVoltage=12.8, startupVoltage=13.0)
+        commands = self.configure(stale, self.MATCHING)
+        self.assertEqual(
+            ["getconfig", "setconfig", "getconfig"], [c["command"] for c in commands]
+        )
+        self.assertEqual(24, commands[1]["shutdownVoltage"])
+        self.assertEqual(24.3, commands[1]["startupVoltage"])
+        self.assertLess(len(json.dumps(commands[1])), 192)
+        with self.assertRaises(SystemExit):
+            self.configure(stale, stale)
 
     def test_setconfig_failure_exits(self):
         stale = dict(self.MATCHING, overrideEnabled=1)
         with self.assertRaises(SystemExit):
-            self.configure(stale, {"error": "bad"})
+            self.configure(stale, self.MATCHING, error="bad")
 
 
 class LogJsonTestCase(LoggingTestCase):
@@ -1081,6 +1177,102 @@ class StopLoop(Exception):
     """Raised by the patched sleep to leave the event loop."""
 
 
+class SnoozeTestCase(LoggingTestCase):
+    """Power off only for this transaction and an acknowledged deadline."""
+
+    def setUp(self):
+        super().setUp()
+        self.args = self.daemon_args("--sleepscript", "/bin/true")
+        self.sender = FakeSender(
+            {
+                "snooze": {
+                    "command": "snooze",
+                    "duration": 15,
+                    "txid": 10,
+                    "unixtime": 100,
+                    "alarmunixtime": 1000,
+                    "error": "",
+                },
+                "getlastsnooze": {
+                    "command": "getlastsnooze",
+                    "txid": 10,
+                    "lastsnoozeunixtime": 100,
+                    "alarmunixtime": 1000,
+                    "alarmset": True,
+                    "error": "",
+                },
+                "cancelsnooze": {
+                    "command": "cancelsnooze",
+                    "txid": 10,
+                    "alarmset": False,
+                    "error": "",
+                },
+            }
+        )
+        self.enterContext(mock.patch.object(sleepypid, "send_command", self.sender))
+        self.enterContext(
+            mock.patch.object(sleepypid.secrets, "randbelow", return_value=9)
+        )
+        self.kernel = self.enterContext(
+            mock.patch.object(sleepypid, "kernel_rtc_bound", return_value=False)
+        )
+        self.script = self.enterContext(
+            mock.patch.object(sleepypid, "call_script", return_value=0)
+        )
+
+    def test_kernel_bound(self):
+        self.kernel.return_value = True
+        self.assertFalse(sleepypid.snooze(self.args, 15))
+        self.assertFalse(self.sender.commands)
+        self.script.assert_not_called()
+
+    def test_recover_lost_ack(self):
+        self.sender.replies["snooze"] = SerialException()
+        self.assertTrue(sleepypid.snooze(self.args, 15))
+        self.script.assert_called_once_with("/bin/true")
+        self.assertEqual("getlastsnooze", self.sender.commands[-1]["command"])
+
+    def test_invalid_ack_does_not_power_off(self):
+        for response in (
+            dict(self.sender.replies["snooze"], alarmset=False),
+            {"error": "bad"},
+            {},
+            SerialException(),
+            {
+                "command": "snooze",
+                "duration": 15,
+                "txid": 10,
+                "unixtime": 100,
+                "alarmunixtime": 500,
+                "error": "",
+            },
+        ):
+            self.sender.replies["snooze"] = response
+            for stale in ({"txid": 9}, {"alarmset": False}, {"alarmunixtime": 500}):
+                with mock.patch.dict(self.sender.replies["getlastsnooze"], stale):
+                    self.assertFalse(sleepypid.snooze(self.args, 15))
+                    self.assertEqual(
+                        {"command": "cancelsnooze", "txid": 10},
+                        self.sender.commands[-1],
+                    )
+        self.script.assert_not_called()
+
+    def test_cancel_on_failed_shutdown(self):
+        self.script.side_effect = [124, OSError("missing")]
+        for _ in range(2):
+            self.assertFalse(sleepypid.snooze(self.args, 15))
+            self.assertEqual(
+                {"command": "cancelsnooze", "txid": 10}, self.sender.commands[-1]
+            )
+
+    def test_unconfirmed_cancel(self):
+        self.script.return_value = 1
+        self.sender.replies["cancelsnooze"] = {"error": "unknown command"}
+        with contextlib.redirect_stderr(io.StringIO()) as stream:
+            self.assertFalse(sleepypid.snooze(self.args, 15))
+        self.assertIn("unconfirmed", stream.getvalue())
+
+
 class LoopTestCase(LoggingTestCase):
     """loop and main"""
 
@@ -1123,12 +1315,32 @@ class LoopTestCase(LoggingTestCase):
             "--maxsleepmins",
             "120",
         )
-        sender = FakeSender({"sensors": self.sensors(12.0), "snooze": {"error": ""}})
-        with mock.patch.object(sleepypid, "call_script") as script:
+        sender = FakeSender(
+            {
+                "sensors": self.sensors(12.0),
+                "snooze": {
+                    "command": "snooze",
+                    "duration": 120,
+                    "txid": 23,
+                    "unixtime": 100,
+                    "alarmunixtime": 7300,
+                    "error": "",
+                },
+            }
+        )
+        with mock.patch.object(
+            sleepypid, "call_script", return_value=0
+        ) as script, mock.patch.object(
+            sleepypid.secrets, "randbelow", return_value=22
+        ), mock.patch.object(
+            sleepypid, "kernel_rtc_bound", return_value=False
+        ):
             with self.assertRaises(SystemExit) as exited:
                 self.run_loop(args, sender, 10)
         self.assertEqual(0, exited.exception.code)
-        self.assertEqual({"command": "snooze", "duration": 120}, sender.commands[-1])
+        self.assertEqual(
+            {"command": "snooze", "duration": 120, "txid": 23}, sender.commands[-1]
+        )
         script.assert_called_once_with("/bin/true")
         window = [line for line in read_log(self.log) if "soc" in line][-1]
         self.assertEqual(0, window["soc"])

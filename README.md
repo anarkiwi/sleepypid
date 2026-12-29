@@ -52,8 +52,15 @@ port=/dev/cu.usbserial-EXAMPLE
 "$cli" upload --fqbn arduino:avr:fio --port "$port" --input-file sleepypi.hex --verify
 ```
 
-After a successful upload, check for a blinking LED and JSON telemetry with
-`"$cli" monitor --port "$port" --config baudrate=9600`. Press Ctrl-C to exit,
+Firmware 1.1.0 accepts the existing daemon's serial commands and reads
+legacy EEPROM settings. You can flash it first and upgrade the daemon later.
+Leave scheduled shutdown disabled until the new daemon and
+[RTC setup](docs/rtc.md) are verified.
+
+After a successful upload, check the LED and open the serial monitor with
+`"$cli" monitor --port "$port" --config baudrate=9600`. Send `{"command":"getconfig"}`
+followed by Enter. Check the version, cutoff, restart voltage and shutdown
+current against your battery configuration. Press Ctrl-C to exit,
 disconnect both USB cables and remove the adapter before fitting the SleepyPi
 to the Raspberry Pi.
 
@@ -62,13 +69,16 @@ to the Raspberry Pi.
 Connect the adapter as above. Open [sleepypi.ino](sleepypi/sleepypi.ino),
 select **Arduino AVR Boards → Arduino Fio** and the adapter's port. Use Library
 Manager to install **Sleepy Pi 2**, **PCF8523**, **Time**, **LowPower_LowPowerLab**,
-**ArduinoJson** and **CRC32**. Select **Verify**, then **Upload**. Check the
+**ArduinoJson 6.21.5** and **CRC32**. Select **Verify**, then **Upload**. Check the
 Serial Monitor at 9600 baud and disconnect as above.
 
 ## Daemon
 
 `sleepypid/sleepypid.py` polls the SleepyPi hat over serial, manages sleep/wake
-duty cycling, and logs telemetry.
+duty cycling, and logs telemetry. Leave `--sleepscript` unset for monitoring.
+Sleep intervals use whole minutes, with `--minsleepmins` and `--maxsleepmins`
+defaulting to 15 and 345. The daemon confirms the alarm before shutdown
+and requests cancellation if the shutdown script fails.
 
 ## Seasonal full-voltage scaling
 
@@ -170,5 +180,6 @@ run inside Docker:
 
 ```
 docker build --target test .
+docker build --target firmware --output type=local,dest=dist .
 ```
 
