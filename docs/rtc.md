@@ -31,7 +31,7 @@ firmware's wake alarm is cancelled and the Pi does not power back on.
 commands, once at start and then every `--rtc-sync-interval-mins` (default
 60). Disable it with `--no-rtc-sync`.
 
-- **NTP synchronized** (`timedatectl show -p NTPSynchronized` is `yes`): the
+- **NTP synchronized** (`timedatectl show -p NTPSynchronized` is `yes` or `chronyc -n waitsync 1` succeeds): the
   system clock is the reference. If the RTC is off by more than
   `--rtc-max-drift` seconds (default 2) it is set with `settime`.
 - **Not synchronized** (typically at boot, before the network is up): the

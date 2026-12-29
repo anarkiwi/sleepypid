@@ -661,7 +661,17 @@ class NtpSynchronizedTestCase(unittest.TestCase):
         )
 
     def test_no_is_not_synchronized(self):
-        self.assertFalse(ntp_synchronized(runner=self.runner("no\n")[0]))
+        for status in (0, 1):
+            runner = mock.Mock(
+                side_effect=[
+                    subprocess.CompletedProcess([], 0, stdout="no\n"),
+                    subprocess.CompletedProcess([], status),
+                ]
+            )
+            self.assertEqual(ntp_synchronized(runner), status == 0)
+            self.assertEqual(
+                runner.call_args.args[0], ["chronyc", "-n", "waitsync", "1"]
+            )
 
     def test_nonzero_rc_is_not_synchronized(self):
         self.assertFalse(ntp_synchronized(runner=self.runner("yes\n", 1)[0]))

@@ -674,18 +674,22 @@ def forecast_enabled(args):
 
 
 def ntp_synchronized(runner=subprocess.run):
-    """True iff systemd reports the system clock as NTP synchronized."""
-    try:
-        result = runner(
-            ["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=10,
-        )
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return False
-    return result.returncode == 0 and result.stdout.strip() == "yes"
+    """Check systemd, then chrony directly on hosts without rtcsync."""
+    for command in (
+        ["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
+        ["chronyc", "-n", "waitsync", "1"],
+    ):
+        try:
+            result = runner(
+                command, capture_output=True, text=True, check=False, timeout=10
+            )
+        except (OSError, subprocess.SubprocessError, ValueError):
+            continue
+        if result.returncode == 0 and (
+            command[0] == "chronyc" or result.stdout.strip() == "yes"
+        ):
+            return True
+    return False
 
 
 def kernel_rtc_bound(sysfs=RTC_SYSFS):
