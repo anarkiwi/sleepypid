@@ -2,7 +2,6 @@
 .github
 **/__pycache__
 *.pyc
-sleepypi
 *.service
 LICENSE
 README.md
