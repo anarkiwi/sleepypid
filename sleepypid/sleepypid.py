@@ -10,6 +10,7 @@ import json
 import math
 import platform
 import random
+import secrets
 import statistics
 import subprocess
 import sys
@@ -19,7 +20,7 @@ import urllib.parse
 import urllib.request
 from collections import defaultdict
 import serial
-from prometheus_client import Gauge, start_http_server
+from prometheus_client import Gauge, Info, start_http_server
 
 MIN_SLEEP_MINS = 15
 MAX_SLEEP_MINS = (6 * 60) - MIN_SLEEP_MINS
@@ -33,6 +34,17 @@ RTC_SYSFS = "/sys/class/rtc"
 RTC_KERNEL_DRIVER = "pcf8523"
 prometheus_prefix = PROMETHEUS_PREFIX
 prometheus_gauges = {}
+DIAGNOSTICS = {
+    "wakeReason": "last_wake_reason",
+    "requestedSeconds": "last_sleep_requested_seconds",
+    "actualSeconds": "last_sleep_actual_seconds",
+    "alarmFallbacks": "alarm_fallback_total",
+    "rtcErrors": "rtc_io_errors_total",
+    "watchdogResets": "watchdog_resets_total",
+    "brownoutResets": "brownout_resets_total",
+    "configValid": "config_crc_valid",
+    "resetCause": "reset_cause",
+}
 
 # Published resting open-circuit volts per cell -> SOC%, ascending (see interp_soc).
 OCV_CURVES = {
@@ -87,15 +99,16 @@ def mean_diff(stats):
 
 
 def sleep_duty_seconds(duty_cycle, sleep_interval_mins, max_sleep_mins):
-    """Calculate sleep period if any based on duty cycle."""
+    """Sample geometric failures before waking, capped in whole minutes."""
     if duty_cycle >= 100:
         return 0
-    if duty_cycle <= 0:
+    probability = duty_cycle / 100
+    if probability <= 0:
         return max_sleep_mins
-    i = 0
-    while random.random() * 100 >= duty_cycle:
-        i += 1
-    return i * sleep_interval_mins
+    failures = math.log1p(-random.random()) / math.log1p(-probability)
+    if failures >= math.ceil(max_sleep_mins / sleep_interval_mins):
+        return max_sleep_mins
+    return int(failures) * sleep_interval_mins
 
 
 def soc_sleep_duty(soc, gamma):
@@ -198,20 +211,37 @@ def send_command(command, args):
         "response": {},
     }
     if response_bytes:
-        summary["response"] = json.loads(response_bytes.decode())
+        try:
+            reply = json.loads(response_bytes)
+        except ValueError as err:
+            raise SerialException("malformed reply") from err
+        if not isinstance(reply, dict):
+            raise SerialException("expected a JSON object")
+        summary["response"] = reply
         command_error = summary["response"].get("error", None)
 
     log_json(args.log, summary, args.prometheus)
     return (summary, command_error)
 
 
+def checked_reply(command, args, sender):
+    """Return a successful reply for this command, or an empty mapping."""
+    try:
+        summary, error = sender(command, args)
+    except (SerialException, OSError):
+        return {}
+    response = summary.get("response", {})
+    if error != "" or response.get("command") != command["command"]:
+        return {}
+    return response
+
+
 def configure_sleepypi(args):
-    """Set SleepyPi's firmware defaults."""
-    summary, command_error = send_command({"command": "getconfig"}, args)
-    response = summary.get("response", "")
-    if command_error or command_error is None:
-        print("getconfig failed")
-        sys.exit(-1)
+    """Apply the thresholds together and verify them with a fresh read."""
+    query = {"command": "getconfig"}
+    response = checked_reply(query, args, send_command)
+    if not response:
+        sys.exit("getconfig failed")
 
     pid_config = {
         "shutdownVoltage": args.deepsleepvoltage,
@@ -220,21 +250,13 @@ def configure_sleepypi(args):
         "overrideEnabled": args.overrideenabled,
         "shutdownRpiCurrent": args.shutdowncurrent,
     }
-    pi_config = {
-        "shutdownVoltage": response["shutdownVoltage"],
-        "startupVoltage": response["startupVoltage"],
-        "snoozeTimeout": response["snoozeTimeout"],
-        "overrideEnabled": response["overrideEnabled"],
-        "shutdownRpiCurrent": response["shutdownRpiCurrent"],
-    }
-
-    if pid_config != pi_config:
-        for k, v in pid_config.items():
-            single_command = {"command": "setconfig", k: v}
-            response, command_error = send_command(single_command, args)
-            if command_error or command_error is None:
-                print("setconfig failed")
-                sys.exit(-1)
+    if pid_config.items() <= response.items():
+        return
+    command = {"command": "setconfig", **pid_config}
+    if not checked_reply(command, args, send_command):
+        sys.exit("setconfig failed")
+    if not pid_config.items() <= checked_reply(query, args, send_command).items():
+        sys.exit("firmware configuration readback failed")
 
 
 def flatten_telemetry(obj):
@@ -261,6 +283,13 @@ def log_prometheus(prometheus, obj):
     if not prometheus:
         return
     for key, value in flatten_telemetry(obj).items():
+        if key == "firmware_version" and isinstance(value, str):
+            if key not in prometheus_gauges:
+                prometheus_gauges[key] = Info(
+                    prometheus_prefix + "firmware", "SleepyPi firmware"
+                )
+            prometheus_gauges[key].info({"version": value})
+            continue
         if isinstance(value, bool):
             value = int(value)
         elif not isinstance(value, (int, float)):
@@ -682,6 +711,18 @@ def step_clock(unixtime):
     time.clock_settime(time.CLOCK_REALTIME, float(unixtime))
 
 
+def firmware_diagnostics(args, sender):
+    """Read the optional diagnostics command without requiring it on older hats."""
+    response = checked_reply({"command": "getdiag"}, args, sender)
+    if not response.get("version") or not DIAGNOSTICS.keys() <= response.keys():
+        return {"firmware_diag_ok": 0}
+    return {
+        "firmware_diag_ok": 1,
+        "firmware_version": response["version"],
+        **{metric: response[key] for key, metric in DIAGNOSTICS.items()},
+    }
+
+
 def rtc_command(command, args, sender):
     """Send an RTC command; return its response, or None on any failure."""
     try:
@@ -717,18 +758,23 @@ def sync_rtc(
             file=sys.stderr,
         )
     response = rtc_command({"command": "gettime"}, args, sender)
-    if response is None:
-        status = {"rtc_sync_ok": 0}
-        log_json(args.log, dict(status), args.prometheus)
-        return status
     if now is None:
         now = time.time()
+    diagnostics = firmware_diagnostics(args, sender)
+    if response is None:
+        status = {"rtc_sync_ok": 0, **diagnostics}
+        log_json(args.log, dict(status), args.prometheus)
+        return status
     if synced is None:
         synced = ntp_synchronized()
     rtc_unixtime = response["unixtime"]
     offset = rtc_unixtime - now
     status = {
+        **diagnostics,
         "rtc_sync_ok": 1,
+        "rtc_sync_timestamp_seconds": now,
+        "rtc_running": response.get("rtcRunning"),
+        "rtc_battery_low": response.get("rtcBatteryLow"),
         "rtc_offset_seconds": offset,
         "ntp_synced": int(synced),
         "rtc_set": 0,
@@ -736,7 +782,7 @@ def sync_rtc(
         "rtc_kernel_driver": int(kernel_bound),
     }
     if synced:
-        if abs(offset) > args.rtc_max_drift:
+        if not kernel_bound and abs(offset) > args.rtc_max_drift:
             settime = {"command": "settime", "unixtime": int(round(now))}
             status["rtc_set"] = int(rtc_command(settime, args, sender) is not None)
     elif (
@@ -747,6 +793,7 @@ def sync_rtc(
         try:
             set_clock(rtc_unixtime)
             status["clock_stepped"] = 1
+            status["rtc_sync_timestamp_seconds"] = rtc_unixtime
         except OSError:
             pass
     log_json(args.log, dict(status), args.prometheus)
@@ -756,6 +803,49 @@ def sync_rtc(
 def call_script(script, timeout=SHUTDOWN_TIMEOUT):
     """Call an external script with a timeout."""
     return subprocess.call(["timeout", str(timeout), script])
+
+
+def snooze(args, duration):
+    """Run poweroff only for a confirmed alarm belonging to this transaction."""
+    if kernel_rtc_bound():
+        print("kernel owns RTC; skipping snooze", file=sys.stderr)
+        return False
+    txid = secrets.randbelow(0xFFFFFFFF) + 1
+    command = {"command": "snooze", "duration": duration, "txid": txid}
+    ack = checked_reply(command, args, send_command)
+    if ack.get("duration") == duration and alarm_matches(
+        ack, txid, duration, "unixtime"
+    ):
+        armed = True
+    else:
+        last = checked_reply({"command": "getlastsnooze"}, args, send_command)
+        armed = last.get("alarmset") is True and alarm_matches(
+            last, txid, duration, "lastsnoozeunixtime"
+        )
+    if armed:
+        try:
+            if call_script(args.sleepscript) == 0:
+                return True
+        except OSError as err:
+            print(f"shutdown script failed: {err}", file=sys.stderr)
+    cancel = checked_reply(
+        {"command": "cancelsnooze", "txid": txid}, args, send_command
+    )
+    if cancel.get("txid") != txid or cancel.get("alarmset") is not False:
+        print("snooze cancellation unconfirmed", file=sys.stderr)
+    return False
+
+
+def alarm_matches(reply, txid, duration, start_key):
+    """Require the requested interval and nonce even when recovering a lost reply."""
+    start = reply.get(start_key)
+    return (
+        reply.get("txid") == txid
+        and reply.get("alarmset", True) is True
+        and isinstance(start, int)
+        and start > 0
+        and reply.get("alarmunixtime") == start + duration * 60
+    )
 
 
 def safe_sync_rtc(args):
@@ -850,11 +940,7 @@ def loop(args):
                         duration = sleep_duty_seconds(
                             duty, args.minsleepmins, args.maxsleepmins
                         )
-                        if duration:
-                            send_command(
-                                {"command": "snooze", "duration": duration}, args
-                            )
-                            call_script(args.sleepscript)
+                        if duration and snooze(args, duration):
                             sys.exit(0)
 
         time.sleep(args.polltime)
@@ -1049,14 +1135,14 @@ def parse_args(argv=None):
     parser.add_argument(
         "--minsleepmins",
         default=MIN_SLEEP_MINS,
-        type=float,
-        help="minimum time to sleep",
+        type=int,
+        help="sleep interval in whole minutes",
     )
     parser.add_argument(
         "--maxsleepmins",
         default=MAX_SLEEP_MINS,
-        type=float,
-        help="maximum time to sleep",
+        type=int,
+        help="maximum sleep in whole minutes",
     )
     parser.add_argument(
         "--overrideenabled",
@@ -1105,7 +1191,15 @@ def parse_args(argv=None):
         type=float,
         help="minutes between RTC syncs",
     )
-    main_args = parser.parse_args(argv)
+    main_args = override_args(parser.parse_args(argv))
+    if not (
+        isinstance(main_args.minsleepmins, int)
+        and isinstance(main_args.maxsleepmins, int)
+        and 2 <= main_args.minsleepmins <= main_args.maxsleepmins <= 1438
+    ):
+        parser.error(
+            "require integer minutes: 2 <= minsleepmins <= maxsleepmins <= 1438"
+        )
     assert main_args.shutdownvoltage > main_args.deepsleepvoltage
     assert main_args.fullvoltage > main_args.shutdownvoltage
     assert main_args.soc_sleep_gamma > 0
@@ -1143,7 +1237,7 @@ def override_args(main_args):
 def main(argv=None):
     """Parse arguments, configure the hat and run the event loop."""
     global prometheus_prefix  # pylint: disable=global-statement
-    main_args = override_args(parse_args(argv))
+    main_args = parse_args(argv)
     if main_args.prometheus:
         prometheus_prefix = main_args.prometheus_prefix
         start_http_server(main_args.prometheus_port)

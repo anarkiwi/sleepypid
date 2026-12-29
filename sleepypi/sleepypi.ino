@@ -1,26 +1,10 @@
-// IDE configuration:
-//
-// * Close power bypass jumper
-// * Set Tools/Board/Arduino AVR Boards/Arduino Fio
-// * Set Tools/Port/ttyUSB<n>
-// * Open power bypass jumper
-//
-// Library installation:
-//
-// * ArduinoJson
-// * CRC32
-// * LowPower_LowPowerLab (needed for Sleepy Pi 2 lib)
-// * PCF8523
-// * Sleepy Pi 2
-// * TimeLib
-
-#include "limits.h"
 #include <ArduinoJson.h>
 #include <CRC32.h>
 #include <EEPROM.h>
 #include <PCF8523.h>
 #include <SleepyPi2.h>
-#include <TimeLib.h>
+#include <Wire.h>
+#include <util/atomic.h>
 
 typedef struct configType {
   float shutdownVoltage;
@@ -37,13 +21,12 @@ typedef struct eepromConfigType {
 
 const configType defaultConfig{
     12.8, // shutdownVoltage: 12V-30V
-    13.0, // startupVoltage: 12V-30V, less than shutdownVoltage
+    13.0, // startupVoltage: 12V-30V, greater than shutdownVoltage
     150,  // shutdownRpiCurrent: 50mA-800mA
     90,   // snoozeTimeout: 90s-600s
     true, // overrideEnabled
 };
 
-const char fwVersion[] = "1.0.5";
 const byte bufferSize = 192;
 const byte alarmPin = 0;
 const byte buttonPin = 1;
@@ -51,14 +34,8 @@ const byte statusLED = 13;
 const byte sampleCount = 12;
 const unsigned long sampleInterval = 5;
 const unsigned long overrideInterval = 120;
-const time_t minSnoozeDurationMin = 2;
-// RTC day alarm must be set < 24h in the future to avoid wraparound.
-const time_t maxSnoozeDurationMin = (24 * 60) - minSnoozeDurationMin;
-// Wake the Pi this long after the snooze duration if no RTC alarm arrives.
-const unsigned long alarmGraceSecs = 120;
-// Power cycle for this long if Pi is stuck in shutdown.
-#define RESETMS (3 * 1e3)
-
+const uint32_t minSnoozeDurationMin = 2;
+const uint32_t maxSnoozeDurationMin = (24 * 60) - minSnoozeDurationMin;
 typedef struct sampleType {
   float supplyVoltage;
   float rpiCurrent;
@@ -76,383 +53,437 @@ typedef struct sampleStatsType {
   bool meanValid;
 } sampleStatsType;
 
-typedef struct cmdHandler {
-  const char *cmd;
-  const char *(*cmdHandlerFunc)(void);
-} cmdHandler;
-
-const cmdHandler endOfHandlers = {
-    NULL,
-    NULL,
-};
-
 bool powerState = false;
 bool powerStateOverride = false;
-bool requestedPowerState = true;
-volatile bool gotAlarm = false;
-bool alarmSet = false;
 byte i = 0;
 char cmdBuffer[bufferSize] = {};
 byte currentSample = 0;
 sampleType samples[sampleCount] = {};
 sampleStatsType sampleStats;
 eepromConfigType eepromConfig;
-unsigned long lastPollTime = millis();
 unsigned long powerOverrideTime = 0;
-unsigned long lastButtonTime = 0;
-unsigned long lastButtonCheck = 0;
-unsigned long snoozeTime = 0;
 unsigned long lastSetPowerTime = 0;
-time_t snoozeUnixtime = 0;
-uint32_t alarmUnixtime = 0;
-unsigned long snoozeDurationSecs = 0;
+uint32_t snoozeUnixtime = 0;
+enum class Request : byte { On, Off, Snooze };
+enum Wake : byte { None, Interrupt, Clock, Deadline, Button };
+Request request = Request::On;
+Wake wakeReason = None;
+volatile bool gotAlarm, pressed;
+uint32_t alarmUnixtime, txid, requestedSeconds, actualSeconds;
+uint32_t lastPollTime, snoozeTime, lastButtonTime, rtcErrors, alarmFallbacks;
+bool configValid, discarding;
+StaticJsonDocument<448> doc;
 
-DynamicJsonDocument doc(bufferSize);
+using Error = const __FlashStringHelper *;
+struct Record;
+struct ResetLog {
+  uint16_t magic, watchdogs, brownouts;
+  byte cause;
+} resets __attribute__((section(".noinit")));
 
-void buttonISR() { lastButtonTime = millis(); }
-
-void enableButton() { attachInterrupt(buttonPin, buttonISR, FALLING); }
-
-void setPower() {
-  lastSetPowerTime = millis();
-  SleepyPi.enablePiPower(powerState);
-  SleepyPi.enableExtPower(powerState);
+// Timer1 overflow supervises the loop without a WDT reset through ATmegaBOOT.
+ISR(TIMER1_OVF_vect) {
+  TIMSK1 = 0;
+  EIMSK = 0;
+  TWCR = 0;
+  UCSR0B = 0;
+  resets.cause = _BV(WDRF);
+  asm volatile("jmp 0" ::: "memory");
 }
 
+void supervise() {
+  byte cause = MCUSR;
+  MCUSR = 0;
+  if ((cause & _BV(PORF)) || resets.magic != 0x5350)
+    resets = {0x5350, 0, 0, 0};
+  if (cause)
+    resets.cause = cause;
+  if (resets.cause & _BV(WDRF))
+    ++resets.watchdogs;
+  if (resets.cause & _BV(BORF))
+    ++resets.brownouts;
+  TCCR1A = 0;
+  TCCR1B = _BV(CS12) | _BV(CS10);
+  TCNT1 = 0;
+  TIFR1 = _BV(TOV1);
+  TIMSK1 = _BV(TOIE1);
+}
+
+void buttonISR() { pressed = true; }
 void alarmISR() { gotAlarm = true; }
 
-void enableAlarm() {
-  SleepyPi.enableAlarm(true);
-  attachInterrupt(alarmPin, alarmISR, FALLING);
-  alarmSet = true;
-  gotAlarm = false;
+void setPower(bool on) {
+  lastSetPowerTime = millis();
+  powerState = on;
+  SleepyPi.enablePiPower(on);
+  SleepyPi.enableExtPower(on);
 }
 
-void disableAlarm() {
-  detachInterrupt(alarmPin);
-  SleepyPi.enableAlarm(false);
-  alarmSet = false;
-  gotAlarm = false;
-  alarmUnixtime = 0;
-  snoozeDurationSecs = 0;
-}
-
-// Program the RTC alarm for alarmUnixtime, or wake immediately if it has
-// already passed.
-void armAlarm(uint32_t nowUnixtime) {
-  if (alarmUnixtime <= nowUnixtime) {
-    alarmSet = true;
-    gotAlarm = true;
-    return;
-  }
-  DateTime alarmTime(alarmUnixtime);
-  SleepyPi.setAlarm(alarmTime.hour(), alarmTime.minute());
-  enableAlarm();
-}
-
-void initRtc() {
-  SleepyPi.rtcInit(true);
-  // After an init, the first alarm always triggers immediately, so configure
-  // and then cancel an alarm.
-  DateTime nowTime(SleepyPi.readTime());
-  DateTime alarmTime(nowTime.unixtime() + 60);
-  enableAlarm();
-  SleepyPi.setAlarm(alarmTime.hour(), alarmTime.minute());
-  disableAlarm();
-}
-
-void readEeprom() {
-  uint8_t *cp = (uint8_t *)&eepromConfig;
-  for (byte j = 0; j < sizeof(eepromConfigType); ++j) {
-    *(cp + j) = EEPROM.read(j);
-  }
-}
-
-void writeEeprom() {
-  eepromConfig.crc = calcCRC();
-  uint8_t *cp = (uint8_t *)&eepromConfig;
-  for (byte j = 0; j < sizeof(eepromConfigType); ++j) {
-    EEPROM.write(j, *(cp + j));
-  }
-}
-
-uint32_t calcCRC() {
-  return CRC32::calculate((uint8_t *)&eepromConfig.config, sizeof(configType));
-}
-
-void bootmsg() {
-  runCmd("getconfig");
-  runCmd("sensors");
-}
-
-void writeDefaultConfig() {
-  memcpy(&eepromConfig.config, &defaultConfig, sizeof(defaultConfig));
-  writeEeprom();
-}
-
-void validateEeprom() {
-  uint32_t crc = calcCRC();
-  if (crc != eepromConfig.crc) {
-    writeDefaultConfig();
-  }
-}
-
-void setup() {
-  Serial.begin(9600);
-  readEeprom();
-  validateEeprom();
-  pinMode(statusLED, OUTPUT);
-  digitalWrite(statusLED, LOW);
-  memset(cmdBuffer, 0, sizeof(cmdBuffer));
-  // cppcheck-suppress memsetClassFloat
-  memset(&sampleStats, 0, sizeof(sampleStatsType));
-  initRtc();
-  enableButton();
-  bootmsg();
-}
-
-bool getCmd() {
-  if (Serial.available()) {
-    char c = Serial.read();
-    if (i == (sizeof(cmdBuffer) - 1)) {
-      c = 0;
-    }
-    if (c == '\n' || c == '\r') {
-      c = 0;
-    }
-    cmdBuffer[i] = c;
-    if (c == 0) {
-      i = 0;
-      return true;
-    } else {
-      ++i;
-    }
-  }
-  return false;
-}
-
-const char *handleSensors() {
-  sampleType *samplePtr = samples + currentSample;
-  doc["rpiCurrent"] = samplePtr->rpiCurrent;
-  doc["supplyVoltage"] = samplePtr->supplyVoltage;
-  doc["mean1mSupplyVoltage"] = sampleStats.mean1mSupplyVoltage;
-  doc["mean1mRpiCurrent"] = sampleStats.mean1mRpiCurrent;
-  doc["min1mSupplyVoltage"] = sampleStats.min1mSupplyVoltage;
-  doc["min1mRpiCurrent"] = sampleStats.min1mRpiCurrent;
-  doc["max1mSupplyVoltage"] = sampleStats.max1mSupplyVoltage;
-  doc["max1mRpiCurrent"] = sampleStats.max1mRpiCurrent;
-  doc["meanValid"] = sampleStats.meanValid;
-  doc["powerState"] = powerState;
-  doc["powerStateOverride"] = powerStateOverride;
-  return "";
-}
-
-const char *handleGetTime() {
-  DateTime nowTime = SleepyPi.readTime();
-  doc["unixtime"] = nowTime.unixtime();
-  doc["rtcBatteryLow"] = SleepyPi.rtcBatteryLow();
-  doc["rtcRunning"] = SleepyPi.isrunning();
-  return "";
-}
-
-const char *handleSetTime() {
-  uint32_t nowUnixtime = doc["unixtime"];
-  if (nowUnixtime == 0) {
-    return "invalid unixtime";
-  }
-  DateTime nowTime(nowUnixtime);
-  SleepyPi.setTime(nowTime);
-  if (alarmSet && !gotAlarm) {
-    armAlarm(nowUnixtime);
-  }
-  handleGetTime();
-  doc["alarmunixtime"] = alarmUnixtime;
-  doc["alarmset"] = alarmSet;
-  return "";
-}
-
-const char *handleSnooze() {
-  time_t duration = doc["duration"];
-  if (duration < minSnoozeDurationMin || duration > maxSnoozeDurationMin) {
-    return "invalid snooze duration";
-  }
-  DateTime nowTime(SleepyPi.readTime());
-  snoozeDurationSecs = (unsigned long)duration * 60UL;
-  alarmUnixtime = nowTime.unixtime() + (uint32_t)snoozeDurationSecs;
-  armAlarm(nowTime.unixtime());
-  DateTime alarmTime(alarmUnixtime);
-  doc["duration"] = duration;
-  doc["alarmhour"] = alarmTime.hour();
-  doc["alarmminute"] = alarmTime.minute();
-  doc["alarmunixtime"] = alarmTime.unixtime();
-  doc["hour"] = nowTime.hour();
-  doc["minute"] = nowTime.minute();
-  doc["unixtime"] = nowTime.unixtime();
-  requestedPowerState = false;
-  snoozeTime = millis();
-  snoozeUnixtime = nowTime.unixtime();
-  return "";
-}
-
-const char *handleGetConfig() {
-  doc["shutdownVoltage"] = eepromConfig.config.shutdownVoltage;
-  doc["startupVoltage"] = eepromConfig.config.startupVoltage;
-  doc["shutdownRpiCurrent"] = eepromConfig.config.shutdownRpiCurrent;
-  doc["snoozeTimeout"] = eepromConfig.config.snoozeTimeout;
-  doc["overrideEnabled"] = eepromConfig.config.overrideEnabled;
-  return "";
-}
-
-bool voltageValid(float voltage) {
-  if (voltage < 12) {
+bool rtcRead(byte reg, byte *data, byte count) {
+  Wire.beginTransmission(PCF8523_ADDRESS);
+  Wire.write(reg);
+  if (Wire.endTransmission() != 0 ||
+      Wire.requestFrom(byte(PCF8523_ADDRESS), count) != count) {
+    ++rtcErrors;
     return false;
   }
-  if (voltage > 30) {
-    return false;
-  }
+  while (count--)
+    *data++ = Wire.read();
   return true;
 }
 
-const char *handleSetConfig() {
-  float shutdownVoltage = doc["shutdownVoltage"];
-  float startupVoltage = doc["startupVoltage"];
-  float shutdownRpiCurrent = doc["shutdownRpiCurrent"];
-  unsigned int snoozeTimeout = doc["snoozeTimeout"];
-  bool overrideEnabled = eepromConfig.config.overrideEnabled;
-  if (doc.containsKey("overrideEnabled")) {
-    overrideEnabled = bool(doc["overrideEnabled"]);
+bool rtcTime(uint32_t &epoch, bool &running, bool &batteryLow) {
+  byte data[10];
+  if (!rtcRead(0, data, sizeof(data)))
+    return false;
+  running = !(data[0] & 0x20) && !(data[3] & 0x80);
+  batteryLow = data[2] & 4;
+  data[3] &= 0x7f;
+  for (byte j = 3; j < sizeof(data); ++j) {
+    if (data[j] > 0x99 || (data[j] & 15) > 9) {
+      ++rtcErrors;
+      return false;
+    }
+    data[j] -= 6 * (data[j] >> 4);
   }
-  if (shutdownVoltage == 0) {
-    shutdownVoltage = eepromConfig.config.shutdownVoltage;
+  if (data[3] > 59 || data[4] > 59 || data[5] > 23 || !data[6] ||
+      data[6] > 31 || !data[8] || data[8] > 12) {
+    ++rtcErrors;
+    return false;
   }
-  if (startupVoltage == 0) {
-    startupVoltage = eepromConfig.config.startupVoltage;
+  epoch = DateTime(2000 + data[9], data[8], data[6], data[5], data[4], data[3])
+              .unixtime();
+  return true;
+}
+
+void disarm() {
+  detachInterrupt(alarmPin);
+  gotAlarm = false;
+  request = Request::On;
+  alarmUnixtime = 0;
+  SleepyPi.enableAlarm(false);
+}
+
+bool armAlarm(uint32_t epoch) {
+  DateTime alarm(epoch);
+  detachInterrupt(alarmPin);
+  gotAlarm = false;
+  Wire.clearWireTimeoutFlag();
+  SleepyPi.setAlarm(alarm.hour(), alarm.minute());
+  SleepyPi.enableAlarm(true);
+  byte control, regs[4];
+  if (!rtcRead(0, &control, 1) || !rtcRead(10, regs, 4))
+    return false;
+  if (Wire.getWireTimeoutFlag() || !(control & 2) ||
+      regs[0] != alarm.minute() + 6 * (alarm.minute() / 10) ||
+      regs[1] != alarm.hour() + 6 * (alarm.hour() / 10) || regs[2] != 0x80 ||
+      regs[3] != 0x80) {
+    ++rtcErrors;
+    return false;
   }
-  if (shutdownRpiCurrent == 0) {
-    shutdownRpiCurrent = eepromConfig.config.shutdownRpiCurrent;
+  attachInterrupt(alarmPin, alarmISR, FALLING);
+  return true;
+}
+
+// Keep the legacy CRC and configuration at EEPROM address zero.
+struct Record {
+  configType config;
+  byte sequence;
+};
+byte slot, sequence;
+int slotAddress(byte index) {
+  return sizeof(eepromConfigType) +
+         index * (sizeof(Record) + sizeof(uint32_t) + 1);
+}
+uint32_t checksum(const Record &record) {
+  return CRC32::calculate((const uint8_t *)&record, sizeof(record));
+}
+void saveConfig(const configType &config) {
+  Record record{config, byte(sequence + 1)};
+  int address = slotAddress(slot ^ 1);
+  EEPROM.update(address, 0);
+  EEPROM.put(address + 1, record);
+  EEPROM.put(address + 1 + sizeof(record), checksum(record));
+  EEPROM.update(address, 0xa5);
+  slot ^= 1;
+  sequence = record.sequence;
+  eepromConfig.config = config;
+  configValid = true;
+}
+
+void loadConfig() {
+  for (byte index = 0; index < 2; ++index) {
+    int address = slotAddress(index);
+    if (EEPROM.read(address) != 0xa5)
+      continue;
+    Record record;
+    uint32_t crc;
+    EEPROM.get(address + 1, record);
+    EEPROM.get(address + 1 + sizeof(record), crc);
+    if (crc == checksum(record) &&
+        (!configValid || byte(record.sequence - sequence) == 1)) {
+      eepromConfig.config = record.config;
+      sequence = record.sequence;
+      slot = index;
+      configValid = true;
+    }
   }
-  if (snoozeTimeout == 0) {
-    snoozeTimeout = eepromConfig.config.snoozeTimeout;
+  if (!configValid) {
+    EEPROM.get(0, eepromConfig);
+    configValid =
+        eepromConfig.crc ==
+        CRC32::calculate((uint8_t *)&eepromConfig.config, sizeof(configType));
+    if (!configValid)
+      eepromConfig.config = defaultConfig;
   }
-  if (!voltageValid(shutdownVoltage)) {
-    return "invalid shutdownVoltage";
+}
+
+bool getCmd() {
+  if (!Serial.available())
+    return false;
+  char c = Serial.read();
+  if (c == '\r' || c == '\n') {
+    cmdBuffer[i] = 0;
+    bool ready = i || discarding;
+    i = 0;
+    return ready;
   }
-  if (!voltageValid(startupVoltage)) {
-    return "invalid startupVoltage";
+  if (i == sizeof(cmdBuffer) - 1 || !c)
+    discarding = true;
+  if (!discarding)
+    cmdBuffer[i++] = c;
+  return false;
+}
+
+Error handleGetTime() {
+  uint32_t now;
+  bool running, low;
+  if (!rtcTime(now, running, low))
+    return F("RTC read failed");
+  doc[F("unixtime")] = now;
+  doc[F("rtcBatteryLow")] = low;
+  doc[F("rtcRunning")] = running;
+  return nullptr;
+}
+
+void alarmStatus() {
+  doc[F("alarmunixtime")] = alarmUnixtime;
+  doc[F("alarmset")] = request == Request::Snooze;
+  doc[F("txid")] = txid;
+}
+
+Error handleSetTime() {
+  uint32_t now = doc[F("unixtime")];
+  if (now < 946684800UL || now >= 4102444800UL)
+    return F("invalid unixtime");
+  SleepyPi.setTime(DateTime(now));
+  if (request == Request::Snooze && alarmUnixtime > now &&
+      !armAlarm(alarmUnixtime))
+    return F("RTC rearm failed");
+  alarmStatus();
+  Error error = handleGetTime();
+  if (error)
+    return error;
+  if (!doc[F("rtcRunning")].as<bool>() ||
+      doc[F("unixtime")].as<uint32_t>() - now > 1) {
+    ++rtcErrors;
+    return F("RTC write failed");
   }
-  if (shutdownVoltage >= startupVoltage) {
-    return "startupVoltage must be greater than shutdownVoltage";
+  return nullptr;
+}
+
+Error handleSnooze() {
+  float duration = doc[F("duration")];
+  if (!(duration >= minSnoozeDurationMin && duration <= maxSnoozeDurationMin) ||
+      duration != uint16_t(duration))
+    return F("invalid snooze duration");
+  uint32_t id = doc[F("txid")];
+  if (doc.containsKey(F("txid")) && (!id || !doc[F("txid")].is<uint32_t>()))
+    return F("invalid txid");
+  if (request == Request::Snooze)
+    return F("already armed");
+  uint32_t now;
+  bool running, low;
+  uint32_t seconds = uint32_t(duration) * 60UL;
+  if (!rtcTime(now, running, low) || !running || !armAlarm(now + seconds)) {
+    disarm();
+    return F("RTC alarm failed");
   }
-  if (shutdownRpiCurrent < 50 || shutdownRpiCurrent > 800) {
-    return "invalid shutdownRpiCurrent";
+  txid = id;
+  snoozeTime = millis();
+  snoozeUnixtime = now;
+  requestedSeconds = seconds;
+  actualSeconds = 0;
+  wakeReason = None;
+  alarmUnixtime = now + seconds;
+  request = Request::Snooze;
+  DateTime alarm(alarmUnixtime), start(now);
+  doc[F("alarmhour")] = alarm.hour();
+  doc[F("alarmminute")] = alarm.minute();
+  doc[F("hour")] = start.hour();
+  doc[F("minute")] = start.minute();
+  doc[F("unixtime")] = now;
+  alarmStatus();
+  return nullptr;
+}
+
+Error handleCancel() {
+  if (!txid || doc[F("txid")].as<uint32_t>() != txid)
+    return F("unknown txid");
+  if (request == Request::Snooze)
+    disarm();
+  alarmStatus();
+  return nullptr;
+}
+
+Error handleDiag() {
+  doc[F("wakeReason")] = byte(wakeReason);
+  doc[F("requestedSeconds")] = requestedSeconds;
+  doc[F("actualSeconds")] = actualSeconds;
+  doc[F("alarmFallbacks")] = alarmFallbacks;
+  doc[F("rtcErrors")] = rtcErrors;
+  doc[F("watchdogResets")] = resets.watchdogs;
+  doc[F("brownoutResets")] = resets.brownouts;
+  doc[F("resetCause")] = resets.cause;
+  doc[F("configValid")] = configValid;
+  return nullptr;
+}
+
+Error handleSensors() {
+  sampleType *samplePtr = samples + currentSample;
+  doc[F("rpiCurrent")] = samplePtr->rpiCurrent;
+  doc[F("supplyVoltage")] = samplePtr->supplyVoltage;
+  doc[F("mean1mSupplyVoltage")] = sampleStats.mean1mSupplyVoltage;
+  doc[F("mean1mRpiCurrent")] = sampleStats.mean1mRpiCurrent;
+  doc[F("min1mSupplyVoltage")] = sampleStats.min1mSupplyVoltage;
+  doc[F("min1mRpiCurrent")] = sampleStats.min1mRpiCurrent;
+  doc[F("max1mSupplyVoltage")] = sampleStats.max1mSupplyVoltage;
+  doc[F("max1mRpiCurrent")] = sampleStats.max1mRpiCurrent;
+  doc[F("meanValid")] = sampleStats.meanValid;
+  doc[F("powerState")] = powerState;
+  doc[F("powerStateOverride")] = powerStateOverride;
+  return nullptr;
+}
+Error handleGetConfig() {
+  doc[F("shutdownVoltage")] = eepromConfig.config.shutdownVoltage;
+  doc[F("startupVoltage")] = eepromConfig.config.startupVoltage;
+  doc[F("shutdownRpiCurrent")] = eepromConfig.config.shutdownRpiCurrent;
+  doc[F("snoozeTimeout")] = eepromConfig.config.snoozeTimeout;
+  doc[F("overrideEnabled")] = eepromConfig.config.overrideEnabled;
+  return nullptr;
+}
+
+// Older daemons send cutoff and restart in consecutive single-field requests.
+float pendingCutoff;
+uint32_t pendingSince;
+Error handleSetConfig(float cutoff) {
+  configType next = eepromConfig.config;
+  if (doc.containsKey(F("shutdownVoltage")))
+    next.shutdownVoltage = doc[F("shutdownVoltage")];
+  if (doc.containsKey(F("startupVoltage")))
+    next.startupVoltage = doc[F("startupVoltage")];
+  if (doc.size() == 2 && doc.containsKey(F("shutdownVoltage")) &&
+      next.shutdownVoltage >= next.startupVoltage &&
+      next.shutdownVoltage < 30) {
+    pendingCutoff = next.shutdownVoltage;
+    pendingSince = millis();
+    doc[F("pendingShutdownVoltage")] = pendingCutoff;
+    return handleGetConfig();
   }
-  if (snoozeTimeout < 90 || snoozeTimeout > 600) {
-    return "invalid snoozeTimeout";
-  }
-  eepromConfig.config.shutdownVoltage = shutdownVoltage;
-  eepromConfig.config.startupVoltage = startupVoltage;
-  eepromConfig.config.shutdownRpiCurrent = shutdownRpiCurrent;
-  eepromConfig.config.snoozeTimeout = snoozeTimeout;
-  eepromConfig.config.overrideEnabled = overrideEnabled;
-  writeEeprom();
+  if (cutoff && doc.size() == 2 && doc.containsKey(F("startupVoltage")) &&
+      millis() - pendingSince < 5000)
+    next.shutdownVoltage = cutoff;
+  if (doc.containsKey(F("shutdownRpiCurrent")))
+    next.shutdownRpiCurrent = doc[F("shutdownRpiCurrent")];
+  if (doc.containsKey(F("snoozeTimeout")))
+    next.snoozeTimeout = doc[F("snoozeTimeout")];
+  if (doc.containsKey(F("overrideEnabled")))
+    next.overrideEnabled = doc[F("overrideEnabled")].as<bool>();
+  if (!(next.shutdownVoltage >= 12 && next.startupVoltage <= 30 &&
+        next.shutdownVoltage < next.startupVoltage))
+    return F("invalid voltage thresholds");
+  if (!(next.shutdownRpiCurrent >= 50 && next.shutdownRpiCurrent <= 800))
+    return F("invalid shutdownRpiCurrent");
+  if (next.snoozeTimeout < 90 || next.snoozeTimeout > 600)
+    return F("invalid snoozeTimeout");
+  if (!configValid || memcmp(&next, &eepromConfig.config, sizeof(next)))
+    saveConfig(next);
   return handleGetConfig();
 }
 
-const char *handleDefaultConfig() {
-  writeDefaultConfig();
-  return handleGetConfig();
+Error dispatch(float cutoff) {
+  const char *cmd = doc[F("command")];
+  if (!cmd)
+    return F("missing command");
+  if (!strcmp_P(cmd, PSTR("sensors")))
+    return handleSensors();
+  if (!strcmp_P(cmd, PSTR("getconfig")))
+    return handleGetConfig();
+  if (!strcmp_P(cmd, PSTR("setconfig")))
+    return handleSetConfig(cutoff);
+  if (!strcmp_P(cmd, PSTR("defaultconfig"))) {
+    saveConfig(defaultConfig);
+    return handleGetConfig();
+  }
+  if (!strcmp_P(cmd, PSTR("gettime")))
+    return handleGetTime();
+  if (!strcmp_P(cmd, PSTR("settime")))
+    return handleSetTime();
+  if (!strcmp_P(cmd, PSTR("snooze")))
+    return handleSnooze();
+  if (!strcmp_P(cmd, PSTR("cancelsnooze")))
+    return handleCancel();
+  if (!strcmp_P(cmd, PSTR("getdiag")))
+    return handleDiag();
+  if (!strcmp_P(cmd, PSTR("getlastsnooze"))) {
+    doc[F("lastsnoozeunixtime")] = snoozeUnixtime;
+    doc[F("lastsnoozeuptimems")] = snoozeTime;
+    alarmStatus();
+    return nullptr;
+  }
+  return F("unknown command");
 }
-
-const char *handleGetLastSnooze() {
-  doc["lastsnoozeunixtime"] = snoozeUnixtime;
-  doc["lastsnoozeuptimems"] = snoozeTime;
-  doc["alarmunixtime"] = alarmUnixtime;
-  doc["alarmset"] = alarmSet;
-  return "";
-}
-
-const cmdHandler getLastSnoozeCmd = {
-    "getlastsnooze",
-    &handleGetLastSnooze,
-};
-
-const cmdHandler defaultConfigCmd = {
-    "defaultconfig",
-    &handleDefaultConfig,
-};
-
-const cmdHandler setConfigCmd = {
-    "setconfig",
-    &handleSetConfig,
-};
-
-const cmdHandler getConfigCmd = {
-    "getconfig",
-    &handleGetConfig,
-};
-
-const cmdHandler snoozeCmd = {
-    "snooze",
-    &handleSnooze,
-};
-
-const cmdHandler getTimeCmd = {
-    "gettime",
-    &handleGetTime,
-};
-
-const cmdHandler setTimeCmd = {
-    "settime",
-    &handleSetTime,
-};
-
-const cmdHandler sensorsCmd = {
-    "sensors",
-    &handleSensors,
-};
-
-const cmdHandler cmdHandlers[] = {
-    defaultConfigCmd, setConfigCmd, getConfigCmd,     snoozeCmd,     getTimeCmd,
-    setTimeCmd,       sensorsCmd,   getLastSnoozeCmd, endOfHandlers,
-};
 
 void handleCmd() {
   digitalWrite(statusLED, HIGH);
-  doc.clear();
-  DeserializationError error = deserializeJson(doc, cmdBuffer);
-  const char *errPtr = NULL;
-  if (error) {
+  float cutoff = pendingCutoff;
+  pendingCutoff = 0;
+  Error error = nullptr;
+  const char *end = strchr(cmdBuffer, '}');
+  if (discarding || !end || end[1 + strspn(end + 1, " \t")] ||
+      deserializeJson(doc, cmdBuffer, DeserializationOption::NestingLimit(1)) ||
+      doc.size() > 6) {
     doc.clear();
+    error = F("invalid command");
   } else {
-    const char *cmd = doc["command"];
-    errPtr = "unknown command";
-    if (cmd) {
-      for (byte j = 0; cmdHandlers[j].cmd; ++j) {
-        const char *compareCmd = cmdHandlers[j].cmd;
-        if (strncmp(cmd, compareCmd, strlen(compareCmd)) == 0) {
-          errPtr = cmdHandlers[j].cmdHandlerFunc();
-          break;
-        }
-      }
-    } else {
-      errPtr = "missing command";
-    }
+    error = dispatch(cutoff);
   }
-  if (errPtr == NULL) {
-    doc["error"] = error.f_str();
-  } else {
-    doc["error"] = errPtr;
+  discarding = false;
+  doc[F("error")] = error ? error : F("");
+  doc[F("uptimems")] = millis();
+  doc[F("version")] = F("1.1.0");
+  if (doc.overflowed())
+    Serial.println(F("{\"error\":\"response too large\"}"));
+  else {
+    serializeJson(doc, Serial);
+    Serial.println();
   }
-  doc["uptimems"] = millis();
-  doc["version"] = fwVersion;
-  serializeJson(doc, Serial);
-  Serial.println();
-  memset(cmdBuffer, 0, sizeof(cmdBuffer));
   digitalWrite(statusLED, LOW);
 }
 
-void runCmd(const char *cmd) {
-  sprintf(cmdBuffer, "{\"command\": \"%s\"}\n", cmd);
+void setup() {
+  supervise();
+  Serial.begin(9600);
+  pinMode(statusLED, OUTPUT);
+  loadConfig();
+  Wire.setWireTimeout(25000, true);
+  if (!SleepyPi.rtcInit(false))
+    ++rtcErrors;
+  SleepyPi.enableAlarm(false);
+  attachInterrupt(buttonPin, buttonISR, FALLING);
+  strcpy_P(cmdBuffer, PSTR("{\"command\":\"getconfig\"}"));
+  handleCmd();
+  strcpy_P(cmdBuffer, PSTR("{\"command\":\"sensors\"}"));
   handleCmd();
 }
 
@@ -493,108 +524,91 @@ void pollSample() {
     RUNNING_MAX(sampleStats.max1mRpiCurrent, samplePtr->rpiCurrent);
   }
 
-  sampleStats.mean1mSupplyVoltage /= validSamples;
-  sampleStats.mean1mRpiCurrent /= validSamples;
-  sampleStats.meanValid = (validSamples == sampleCount);
+  if (validSamples) {
+    sampleStats.mean1mSupplyVoltage /= validSamples;
+    sampleStats.mean1mRpiCurrent /= validSamples;
+    sampleStats.meanValid = validSamples == sampleCount;
+  }
   digitalWrite(statusLED, LOW);
 }
 
-unsigned long timeDiff(unsigned long x, unsigned long nowTime) {
-  if (nowTime >= x) {
-    return nowTime - x;
+void checkWake(uint32_t now, bool poll) {
+  uint32_t elapsed = now - snoozeTime;
+  if (gotAlarm)
+    wakeReason = Interrupt;
+  else if (elapsed >= requestedSeconds * 1000UL)
+    wakeReason = Deadline;
+  else if (poll) {
+    uint32_t epoch;
+    bool running, low;
+    if (rtcTime(epoch, running, low) && running && epoch >= alarmUnixtime)
+      wakeReason = Clock;
   }
-  return (ULONG_MAX - x) + nowTime;
+  if (wakeReason != None) {
+    actualSeconds = elapsed / 1000UL;
+    if (wakeReason != Interrupt)
+      ++alarmFallbacks;
+    disarm();
+  }
 }
 
-bool timedOut(unsigned long x, unsigned long nowTime,
-              unsigned long timeoutSecs) {
-  return timeDiff(x, nowTime) > (timeoutSecs * 1000UL);
+void checkButton(uint32_t now) {
+  bool event;
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    event = pressed;
+    pressed = false;
+  }
+  if (event && eepromConfig.config.overrideEnabled &&
+      (!lastButtonTime || now - lastButtonTime >= 50)) {
+    lastButtonTime = now;
+    if (request == Request::Snooze) {
+      actualSeconds = (now - snoozeTime) / 1000UL;
+      disarm();
+    }
+    wakeReason = Button;
+    request = powerState ? Request::Off : Request::On;
+    setPower(!powerState);
+    powerStateOverride = true;
+    powerOverrideTime = now;
+  }
+  if (now - powerOverrideTime >= overrideInterval * 1000UL)
+    powerStateOverride = false;
+}
+
+void controlPower(uint32_t now) {
+  if (powerStateOverride || !sampleStats.meanValid)
+    return;
+  const configType &config = eepromConfig.config;
+  float voltage = sampleStats.mean1mSupplyVoltage;
+  bool halted = sampleStats.mean1mRpiCurrent < config.shutdownRpiCurrent;
+  uint32_t timeout = config.snoozeTimeout * 1000UL;
+  if (!powerState) {
+    if (request == Request::On && voltage >= config.startupVoltage)
+      setPower(true);
+  } else if (voltage < config.shutdownVoltage) {
+    setPower(false);
+  } else if (request != Request::On) {
+    if (halted || now - snoozeTime >= timeout)
+      setPower(false);
+  } else if (halted && now - lastSetPowerTime >= timeout) {
+    setPower(false);
+    delay(3000);
+    setPower(true);
+  }
 }
 
 void loop() {
-  if (getCmd()) {
+  TCNT1 = 0;
+  if (getCmd())
     handleCmd();
-  }
-  unsigned long nowTime = millis();
-  bool alarmPending = alarmSet && !gotAlarm;
-  if (alarmPending &&
-      timedOut(snoozeTime, nowTime, snoozeDurationSecs + alarmGraceSecs)) {
-    gotAlarm = true;
-  }
-  if (timedOut(lastPollTime, nowTime, sampleInterval)) {
+  uint32_t now = millis();
+  bool poll = now - lastPollTime >= sampleInterval * 1000UL;
+  if (request == Request::Snooze)
+    checkWake(now, poll);
+  if (poll) {
     pollSample();
-    lastPollTime = nowTime;
-    // The RTC passed the alarm time without delivering an interrupt.
-    if (alarmPending && SleepyPi.readTime().unixtime() >= alarmUnixtime) {
-      gotAlarm = true;
-    }
+    lastPollTime = now;
   }
-  if (gotAlarm) {
-    requestedPowerState = true;
-    disableAlarm();
-    bootmsg();
-  }
-  if (lastButtonCheck != lastButtonTime) {
-    lastButtonCheck = lastButtonTime;
-    if (eepromConfig.config.overrideEnabled) {
-      powerOverrideTime = nowTime;
-      powerState = !powerState;
-      requestedPowerState = powerState;
-      setPower();
-    }
-  }
-  powerStateOverride = lastButtonCheck &&
-                       !timedOut(powerOverrideTime, nowTime, overrideInterval);
-
-  if (!powerStateOverride && sampleStats.meanValid) {
-    if (powerState) {
-      // shutdown voltage for at least 1m
-      bool shutdownVoltage =
-          sampleStats.mean1mSupplyVoltage < eepromConfig.config.shutdownVoltage;
-
-      // shutdown on low voltage, no matter if Pi is on or off.
-      if (shutdownVoltage) {
-        powerState = false;
-        setPower();
-      } else {
-        // In shutdown current for at least 1m
-        bool shutdownRpiCurrent = sampleStats.mean1mRpiCurrent <
-                                  eepromConfig.config.shutdownRpiCurrent;
-
-        // Pi is on, did not request a shutdown, but is drawing only shutdown
-        // current for 1m. Reset it, with at least snoozeTimeout seconds between
-        // power cycle attempts.
-        if (requestedPowerState) {
-          bool setPowerTimeout = timedOut(lastSetPowerTime, nowTime,
-                                          eepromConfig.config.snoozeTimeout);
-
-          if (shutdownRpiCurrent && setPowerTimeout) {
-            powerState = false;
-            setPower();
-            delay(RESETMS);
-            powerState = true;
-            setPower();
-          }
-          // Pi is on, requested a shutdown, and is now drawing shutdown current
-          // or timed out waiting for shutdown current.
-        } else {
-          bool snoozeTimedOut =
-              timedOut(snoozeTime, nowTime, eepromConfig.config.snoozeTimeout);
-
-          if (shutdownRpiCurrent || snoozeTimedOut) {
-            powerState = false;
-            setPower();
-          }
-        }
-      }
-    } else {
-      bool startupVoltage =
-          sampleStats.mean1mSupplyVoltage >= eepromConfig.config.startupVoltage;
-
-      if (startupVoltage && requestedPowerState) {
-        powerState = true;
-        setPower();
-      }
-    }
-  }
+  checkButton(now);
+  controlPower(now);
 }
