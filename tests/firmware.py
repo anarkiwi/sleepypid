@@ -193,11 +193,20 @@ class Firmware(unittest.TestCase):
         self.assertGreaterEqual(on["seconds"], 3605)
         self.assertEqual(self.query("gethistory", index=1)["kind"], "off")
         self.send("check-eeprom")
+        self.check_daemon_history(on, off)
         self.send("reset")
         self.boot()
         self.assertEqual(self.query("gethistory")["seq"], 1)
         self.reject_index("gethistory", 1)
         self.reject_index("getvoltage", 0)
+
+    def check_daemon_history(self, on, off):
+        """Read the completed cycle through the daemon serial transport."""
+        self.connect(sleepypid)
+        metrics = sleepypid.history_metrics(self.args)
+        self.assertEqual(metrics["last_off_seconds"], on["seconds"])
+        self.assertEqual(metrics["last_on_seconds"], off["seconds"])
+        self.assertEqual(metrics["off_voltage_samples"], 5)
 
     def test_voltage_wrap(self):
         """Keep the latest day of completed off hours until the next shutdown."""

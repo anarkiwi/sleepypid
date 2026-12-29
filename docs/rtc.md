@@ -97,8 +97,7 @@ configured prefix.
 
 Firmware 1.2.0 keeps both histories in controller RAM. They survive Pi power
 cycles while the controller remains powered and clear on controller reset or
-power loss. Only configuration uses EEPROM. The daemon does not collect these
-records automatically.
+power loss. Only configuration uses EEPROM. Enable [startup collection](solar.md#power-cycles) with `--power-history`.
 
 Send either JSON command over serial at 9600 baud. Index 0 (the default)
 selects the newest record. Read through `count - 1` for older entries.

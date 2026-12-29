@@ -90,8 +90,8 @@ class SleepyidTestCase(unittest.TestCase):
 
     def test_daylength_hours(self):
         # southern hemisphere: winter solstice (Jun) shorter than summer (Dec)
-        june = daylength_hours(172, -41.1)
-        december = daylength_hours(355, -41.1)
+        june = daylength_hours(172, -40.0)
+        december = daylength_hours(355, -40.0)
         self.assertLess(june, december)
         self.assertAlmostEqual(june, 9.2, delta=0.4)
         self.assertAlmostEqual(december, 15.1, delta=0.4)
@@ -99,7 +99,7 @@ class SleepyidTestCase(unittest.TestCase):
         self.assertAlmostEqual(daylength_hours(172, 0.0), 12.0, delta=0.2)
 
     def test_seasonal_duty_scale(self):
-        args = SimpleNamespace(winter_duty_scale=0.5, latitude=-41.102223)
+        args = SimpleNamespace(winter_duty_scale=0.5, latitude=-40.0)
         winter = seasonal_duty_scale(args, datetime.date(2026, 6, 21))
         summer = seasonal_duty_scale(args, datetime.date(2026, 12, 21))
         # southern hemisphere: darkest June -> banks hardest, lightest Dec -> free
@@ -108,14 +108,14 @@ class SleepyidTestCase(unittest.TestCase):
         self.assertLess(winter, summer)
 
     def test_seasonal_duty_scale_disabled(self):
-        off = SimpleNamespace(winter_duty_scale=1.0, latitude=-41.102223)
+        off = SimpleNamespace(winter_duty_scale=1.0, latitude=-40.0)
         self.assertEqual(1.0, seasonal_duty_scale(off, datetime.date(2026, 6, 21)))
 
     def test_seasonal_duty_scale_energy_ramp(self):
         # energy-based interpolation banks harder than a daylength-linear ramp
         # through the dark half: winter's low sun angle cuts charge more than
         # the shorter day implies.
-        args = SimpleNamespace(winter_duty_scale=0.5, latitude=-41.102223)
+        args = SimpleNamespace(winter_duty_scale=0.5, latitude=-40.0)
         when = datetime.date(2026, 5, 1)
         energy = seasonal_duty_scale(args, when)
         daylengths = [daylength_hours(d, args.latitude) for d in range(1, 366)]
@@ -126,7 +126,7 @@ class SleepyidTestCase(unittest.TestCase):
         self.assertLess(energy, 0.5 + light * 0.5)
 
     def test_seasonal_light_bounds(self):
-        args = SimpleNamespace(latitude=-41.102223)
+        args = SimpleNamespace(latitude=-40.0)
         self.assertAlmostEqual(
             0.0, seasonal_light(args, datetime.date(2026, 6, 21)), places=2
         )
@@ -146,7 +146,7 @@ class SleepyidTestCase(unittest.TestCase):
 
     def test_forecast_light_factor(self):
         when = datetime.date(2026, 6, 21)
-        lat = -41.102223
+        lat = -40.0
         clearsky = clearsky_radiation(when.timetuple().tm_yday, lat)
         # a clear forecast (~ clear-sky energy) -> full light, no extra sleep
         self.assertGreater(forecast_light_factor([clearsky] * 3, when, lat), 0.95)
@@ -199,8 +199,8 @@ class SleepyidTestCase(unittest.TestCase):
             forecast_refresh_hours=6.0,
             forecast_max_age_hours=48.0,
             forecast_provider="open-meteo",
-            latitude=-41.102223,
-            longitude=174.8,
+            latitude=-40.0,
+            longitude=120.0,
             forecast_days=3,
         )
 
@@ -358,7 +358,7 @@ class SleepyidTestCase(unittest.TestCase):
 
     def test_prometheus_prefix_empty(self):
         # an empty prefix exports bare metric names for drop-in compatibility
-        # with the legacy pushgateway series (e.g. ridge-pi deployment).
+        # with the legacy pushgateway series.
         original_prefix = sleepypid.prometheus_prefix
         sleepypid.prometheus_prefix = ""
         try:
@@ -471,7 +471,6 @@ class SleepyidTestCase(unittest.TestCase):
             fullvoltage=26.0,
             shutdownvoltage=24.3,
         )
-        # real ridge-pi 8S pack: overnight low, then midday peak
         self.assertAlmostEqual(64.5, calc_soc(26.29, args), places=1)
         self.assertAlmostEqual(90.2, calc_soc(26.81, args), places=1)
         linear = SimpleNamespace(
@@ -1092,8 +1091,8 @@ class ForecastIoTestCase(unittest.TestCase):
         base = {
             "forecast_provider": provider,
             "forecast_url": "",
-            "latitude": -41.1,
-            "longitude": 174.8,
+            "latitude": -40.0,
+            "longitude": 120.0,
             "forecast_days": 3,
             "forecast_key": "k",
             "forecast_timeout": 7,
@@ -1104,7 +1103,7 @@ class ForecastIoTestCase(unittest.TestCase):
     def test_open_meteo_request(self):
         url, headers, body = forecast_request(self.args("open-meteo"))
         self.assertTrue(url.startswith("https://api.open-meteo.com/v1/forecast?"))
-        self.assertIn("latitude=-41.1", url)
+        self.assertIn("latitude=-40.0", url)
         self.assertIn("forecast_days=3", url)
         self.assertEqual(({}, None), (headers, body))
         url, _, _ = forecast_request(
@@ -1117,7 +1116,7 @@ class ForecastIoTestCase(unittest.TestCase):
         self.assertEqual("https://forecast-v2.metoceanapi.com/point/time", url)
         self.assertEqual("k", headers["x-api-key"])
         payload = json.loads(body)
-        self.assertEqual([{"lon": 174.8, "lat": -41.1}], payload["points"])
+        self.assertEqual([{"lon": 120.0, "lat": -40.0}], payload["points"])
         self.assertEqual(72, payload["time"]["repeat"])
 
     def test_unknown_provider(self):
@@ -1149,8 +1148,8 @@ class ForecastIoTestCase(unittest.TestCase):
                 forecast_refresh_hours=6.0,
                 forecast_max_age_hours=48.0,
                 forecast_provider="metservice",
-                latitude=-41.1,
-                longitude=174.8,
+                latitude=-40.0,
+                longitude=120.0,
             )
 
             def boom(_args):
@@ -1273,6 +1272,154 @@ class SnoozeTestCase(LoggingTestCase):
         self.assertIn("unconfirmed", stream.getvalue())
 
 
+class SolarTest(LoggingTestCase):
+    """Synthetic UTC hourly forecasts and storage bounds."""
+
+    def site(self, *extra):
+        return self.daemon_args(
+            "--solar-monitor",
+            "--latitude",
+            "12.34567",
+            "--longitude",
+            "0",
+            "--solar-load-ratio",
+            "8",
+            *extra
+        )
+
+    @staticmethod
+    def weather():
+        return {
+            "daily": {"shortwave_radiation_sum": [10, 20, 30]},
+            "hourly": {
+                "time": [3600 * i for i in range(49)],
+                "shortwave_radiation": [500] * 49,
+            },
+        }
+
+    def test_fractional_hour_and_drawdown(self):
+        args = self.site()
+        flux = {str(3600 * i): 0 for i in range(1, 26)}
+        flux["3600"] = 1000
+        flux[str(25 * 3600)] = 500
+        result = sleepypid.solar_budget(args, flux, 900)
+        self.assertEqual(result["solar_output_load_ratio"], 8)
+        self.assertEqual(result["solar_peak_sun_hours"], 0.875)
+        self.assertEqual(result["solar_balance_load_hours"], -17)
+        self.assertEqual(result["solar_storage_load_hours"], 23)
+        self.assertEqual(result["solar_break_even_sun_hours"], 3)
+        self.assertNotIn("solar_energy_wh", result)
+        for missing in (None, -1, True, "0", float("nan")):
+            flux["7200"] = missing
+            self.assertEqual(
+                sleepypid.solar_budget(args, flux, 900), {"solar_forecast_valid": 0}
+            )
+
+    def test_physical_model(self):
+        args = self.site(
+            "--panel-watts",
+            "100",
+            "--panel-yield",
+            "0.8",
+            "--load-watts",
+            "10",
+            "--panel-tilt",
+            "30",
+            "--panel-azimuth",
+            "90",
+            "--battery-ah",
+            "20",
+            "--battery-volts",
+            "12",
+            "--battery-usable",
+            "0.75",
+        )
+        args.solar_load_ratio = 99
+        url = forecast_request(args)[0]
+        self.assertIn("hourly=global_tilted_irradiance", url)
+        self.assertIn("azimuth=-90", url)
+        self.assertNotIn("12.34567", url)
+        flux = {str(3600 * i): 500 if i <= 6 else 0 for i in range(1, 25)}
+        result = sleepypid.solar_budget(args, flux, 0)
+        self.assertEqual(result["solar_output_watts"], 40)
+        self.assertEqual(result["solar_balance_wh"], 0)
+        self.assertEqual(result["solar_energy_wh"], 240)
+        self.assertEqual(result["battery_usable_wh"], 180)
+        self.assertEqual(result["solar_storage_margin_wh"], 0)
+
+    def test_monitor_cache(self):
+        args = self.site()
+        fetch = mock.Mock(return_value=self.weather())
+        _, status = update_forecast(args, now=3600, fetcher=fetch)
+        self.assertEqual(status["_hourly"]["7200"], 500)
+        with open(args.forecast_cache, encoding="utf8") as f:
+            self.assertNotIn("12.34567", f.read())
+        update_forecast(args, now=3601, fetcher=fetch)
+        fetch.assert_called_once()
+        update_forecast(args, now=3599, fetcher=fetch)
+        args.longitude = 5
+        update_forecast(args, now=3600, fetcher=fetch)
+        self.assertEqual(fetch.call_count, 3)
+        bad = self.weather()
+        bad["hourly"]["time"][0] = 3600
+        _, status = update_forecast(args, now=36000, fetcher=lambda _: bad)
+        self.assertIsNone(status["_hourly"])
+        bad["daily"] = {}
+        _, status = update_forecast(args, now=72000, fetcher=lambda _: bad)
+        self.assertEqual(status["forecast_fetch_error"], 1)
+
+    def test_monitor_expiry(self):
+        args = self.site("--forecast-max-age-hours", "2")
+        state = sleepypid.ForecastState()
+        raw = {
+            "forecast_age_seconds": 7100,
+            "forecast_fetch_error": 1,
+            "_hourly": {str(i * 3600): 0 for i in range(50)},
+        }
+        with mock.patch.object(
+            sleepypid, "update_forecast", return_value=(0.2, raw)
+        ) as fetch:
+            state.poll(args, 10000)
+            state.poll(args, 10010)
+            self.assertEqual(state.telemetry["forecast_age_seconds"], 7110)
+            state.poll(args, 10100)
+            fetch.assert_called_once()
+        self.assertEqual(state.factor, 1)
+        self.assertEqual(state.telemetry["forecast_age_seconds"], -1)
+        self.assertEqual(
+            [row["solar_forecast_valid"] for row in read_log(self.log)], [1, 1, 0]
+        )
+
+    def test_invalid_options(self):
+        for extra in (
+            ["--latitude", "91"],
+            ["--panel-tilt", "5"],
+            ["--battery-usable", "1.1"],
+            ["--solar-load-ratio", "0"],
+            ["--forecast-provider", "none"],
+            ["--panel-azimuth", "360"],
+            ["--panel-tilt", "10", "--panel-azimuth", "0"],
+        ):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(
+                io.StringIO()
+            ):
+                self.site(*extra)
+
+    def test_invalid_forecast_clears_old_gauges(self):
+        gauge = mock.Mock()
+        with mock.patch.dict(
+            sleepypid.prometheus_gauges,
+            {"solar_output_watts": gauge, "solar_forecast_valid": mock.Mock()},
+            clear=True,
+        ):
+            log_prometheus(True, {"solar_forecast_valid": 0})
+            self.assertEqual(str(gauge.set.call_args.args[0]), "nan")
+
+    def test_voltage_clock_correction(self):
+        history = [[300, 12], [50, 12], [40, 12], None, [90, 0], [100, 13]]
+        self.assertEqual(prune_voltage_history(history, 100, 60), [[50, 12], [100, 13]])
+
+
 class LoopTestCase(LoggingTestCase):
     """loop and main"""
 
@@ -1304,6 +1451,46 @@ class LoopTestCase(LoggingTestCase):
             except StopLoop:
                 pass
         return sleeps, mocks
+
+    def test_invalid_sample_cannot_schedule_sleep(self):
+        args = self.daemon_args(
+            "--no-rtc-sync", "--window_samples", "2", "--sleepscript", "/bin/true"
+        )
+        for invalid in (
+            {"meanValid": False},
+            {"powerState": False},
+            {sleepypid.MEAN_V: 0},
+            {"command": "getconfig"},
+        ):
+            sender = FakeSender({"sensors": {**self.sensors(12), **invalid}})
+            self.run_loop(args, sender, 2)
+            self.assertEqual([c["command"] for c in sender.commands], ["sensors"] * 2)
+
+    def test_monitor_only(self):
+        args = self.daemon_args(
+            "--no-rtc-sync",
+            "--window_samples",
+            "2",
+            "--power-history",
+            "--solar-monitor",
+            "--latitude",
+            "0",
+            "--longitude",
+            "0",
+            "--solar-load-ratio",
+            "4",
+        )
+        sender = FakeSender({"sensors": self.sensors(14)})
+        _, mocks = self.run_loop(
+            args,
+            sender,
+            3,
+            history_metrics={"return_value": {"history_ok": 1}},
+            update_forecast={"return_value": (0.0, {"forecast_age_seconds": 0})},
+        )
+        mocks["history_metrics"].assert_called_once()
+        mocks["update_forecast"].assert_called_once()
+        self.assertEqual(read_log(self.log)[-1]["duty"], 100)
 
     def test_low_battery_snoozes_and_exits(self):
         args = self.daemon_args(
@@ -1430,6 +1617,92 @@ class LoopTestCase(LoggingTestCase):
         ):
             with self.assertRaises(AssertionError, msg=argv):
                 parse_args(argv)
+
+
+class HistoryTest(unittest.TestCase):
+    """Read retained records without applying them to the live policy."""
+
+    def setUp(self):
+        self.events = [
+            {"seq": 4, "kind": "on", "unixtime": 0, "seconds": 9000},
+            {"seq": 3, "kind": "off", "unixtime": 300, "seconds": 3000},
+            {"seq": 2, "kind": "on", "unixtime": 0, "seconds": 50},
+            {"seq": 1, "kind": "boot", "unixtime": 0, "seconds": 0},
+        ]
+        self.voltages = [
+            {
+                "offsetSeconds": 7200,
+                "samples": 2,
+                "minMv": 12000,
+                "meanMv": 13000,
+                "maxMv": 14000,
+            },
+            {"offsetSeconds": 3600, "samples": 0, "minMv": 0, "meanMv": 0, "maxMv": 0},
+            {
+                "offsetSeconds": 0,
+                "samples": 3,
+                "minMv": 11000,
+                "meanMv": 12000,
+                "maxMv": 13000,
+            },
+        ]
+
+    def read(self, reset=False):
+        def sender(command, _args):
+            index = command["index"]
+            if command["command"] == "gethistory":
+                events = (
+                    self.events[2:] if reset and send.call_count > 4 else self.events
+                )
+                record = dict(events[index], count=len(events))
+            else:
+                record = dict(self.voltages[index], count=len(self.voltages))
+                record.setdefault("seq", 3)
+            return {"response": {**record, **command}}, ""
+
+        with mock.patch.object(sleepypid, "send_command", side_effect=sender) as send:
+            return sleepypid.history_metrics(None)
+
+    def test_power_cycle(self):
+        result = self.read()
+        self.assertEqual(result["last_cycle_duty"], 0.25)
+        self.assertEqual(result["last_off_seconds"], 9000)
+        self.assertEqual(result["last_power_on_unixtime"], 0)
+        self.assertEqual(result["off_voltage_samples"], 5)
+        self.assertEqual(result["off_voltage_min_volts"], 11)
+        self.assertEqual(result["off_voltage_max_volts"], 14)
+        self.assertEqual(result["off_voltage_mean_volts"], 12.4)
+
+    def test_first_boot(self):
+        self.events = self.events[2:]
+        result = self.read()
+        self.assertEqual(result["history_seq"], 2)
+        self.assertNotIn("last_off_seconds", result)
+
+    def test_inconsistent_snapshots(self):
+        self.assertFalse(self.read(reset=True)["history_ok"])
+        self.voltages[1]["seq"] = 1
+        self.assertFalse(self.read()["off_voltage_ok"])
+        self.events[1]["seq"] = 2
+        self.assertFalse(self.read()["history_ok"])
+        self.events[1]["seq"] = None
+        self.assertFalse(self.read()["history_ok"])
+
+    def test_empty_voltage(self):
+        for record in self.voltages:
+            record["samples"] = 0
+        self.assertFalse(self.read()["off_voltage_ok"])
+
+    def test_unsupported_or_bad_history(self):
+        for reply in (
+            SerialException(),
+            {"error": "unknown"},
+            {"command": "gethistory", "index": 0, "count": 17, "error": ""},
+        ):
+            sender = FakeSender({"gethistory": reply})
+            with mock.patch.object(sleepypid, "send_command", sender):
+                self.assertFalse(sleepypid.history_metrics(None)["history_ok"])
+            self.assertEqual(len(sender.commands), 1)
 
 
 if __name__ == "__main__":

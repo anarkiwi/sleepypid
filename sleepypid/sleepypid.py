@@ -6,6 +6,7 @@ import argparse
 import bisect
 import copy
 import datetime
+import hashlib
 import json
 import math
 import platform
@@ -15,6 +16,7 @@ import statistics
 import subprocess
 import sys
 import time
+import tempfile
 import os
 import urllib.parse
 import urllib.request
@@ -127,7 +129,20 @@ def soc_sleep_duty(soc, gamma):
 
 def prune_voltage_history(history, now, max_age_seconds):
     """Drop samples older than max_age_seconds, preserving ascending order."""
-    return [sample for sample in history if now - sample[0] <= max_age_seconds]
+    if not isinstance(history, list):
+        return []
+    clean = []
+    for sample in history:
+        if not isinstance(sample, (list, tuple)) or len(sample) != 2:
+            continue
+        if (
+            all(nonnegative(v) for v in sample)
+            and sample[1] > 0
+            and 0 <= now - sample[0] <= max_age_seconds
+            and (not clean or sample[0] > clean[-1][0])
+        ):
+            clean.append(sample)
+    return clean
 
 
 def voltage_trend(history, min_span_seconds):
@@ -141,9 +156,10 @@ def voltage_trend(history, min_span_seconds):
         return None
     last_ts, last_v = history[-1]
     baseline = None
-    for sample in history:
+    for sample in reversed(history[:-1]):
         if last_ts - sample[0] >= min_span_seconds:
             baseline = sample
+            break
     if baseline is None:
         return None
     return (last_v - baseline[1]) * 3600.0 / (last_ts - baseline[0])
@@ -282,6 +298,10 @@ def log_prometheus(prometheus, obj):
     """Update Prometheus gauges from a telemetry object."""
     if not prometheus:
         return
+    if obj.get("solar_forecast_valid") == 0:
+        for name, gauge in prometheus_gauges.items():
+            if name.startswith("solar_"):
+                gauge.set(math.nan)
     for key, value in flatten_telemetry(obj).items():
         if key == "firmware_version" and isinstance(value, str):
             if key not in prometheus_gauges:
@@ -522,6 +542,144 @@ FORECAST_PARSERS = {
 }
 
 
+def nonnegative(value):
+    """Finite nonnegative scalar from JSON or a command line option."""
+    return type(value) in (float, int) and math.isfinite(value) and value >= 0
+
+
+def solar_options(parser):
+    """Register optional monitoring inputs in battery-side units."""
+    parser.add_argument(
+        "--power-history",
+        action="store_true",
+        help="read firmware RAM history on startup",
+    )
+    parser.add_argument(
+        "--solar-monitor",
+        action="store_true",
+        help="forecast the rolling 24-hour solar energy budget",
+    )
+    for name, help_text in {
+        "solar-load-ratio": "effective horizontal peak output divided by site demand",
+        "panel-watts": "array nameplate watts",
+        "panel-yield": "net delivered fraction of nameplate output",
+        "panel-tilt": "degrees from horizontal",
+        "panel-azimuth": "degrees clockwise from north",
+        "load-watts": "whole-site continuous demand at the pack",
+        "battery-ah": "pack capacity in ampere hours",
+        "battery-volts": "nominal pack voltage",
+        "battery-usable": "usable fraction of nominal pack energy",
+    }.items():
+        parser.add_argument("--" + name, type=float, help=help_text)
+
+
+def validate_solar(args, parser):
+    """Require an explicit resource basis and avoid mixing calibration planes."""
+    if not args.solar_monitor:
+        return
+    if (
+        args.forecast_provider != "open-meteo"
+        or args.latitude is None
+        or args.longitude is None
+    ):
+        parser.error("solar monitoring requires Open-Meteo, latitude and longitude")
+    if not (-90 <= args.latitude <= 90 and -180 <= args.longitude <= 180):
+        parser.error("invalid site coordinates")
+    for key in (
+        "panel_watts",
+        "panel_yield",
+        "load_watts",
+        "battery_ah",
+        "battery_volts",
+        "battery_usable",
+        "solar_load_ratio",
+        "forecast_refresh_hours",
+        "forecast_max_age_hours",
+        "forecast_days",
+    ):
+        value = getattr(args, key)
+        if value is not None and (not nonnegative(value) or not value):
+            parser.error(f"{key} must be positive and finite")
+    if (args.panel_yield or 0) > 1 or (args.battery_usable or 0) > 1:
+        parser.error("yield and usable fractions must be at most one")
+    if (
+        not 0 <= (args.panel_tilt or 0) <= 90
+        or not 0 <= (args.panel_azimuth or 0) < 360
+    ):
+        parser.error("invalid panel angles")
+    if args.panel_tilt and args.panel_azimuth is None:
+        parser.error("a tilted panel requires an azimuth")
+    if not (args.panel_watts and args.panel_yield and args.load_watts):
+        if args.panel_tilt or not args.solar_load_ratio:
+            parser.error(
+                "provide panel watts, yield and load watts or a horizontal solar load ratio"
+            )
+
+
+def solar_query(args):
+    """Request UTC hour-ending irradiance at the forecast grid location."""
+    query = {
+        "latitude": round(args.latitude, 2),
+        "longitude": round(args.longitude, 2),
+        "forecast_days": max(3, args.forecast_days),
+        "timeformat": "unixtime",
+        "hourly": "shortwave_radiation",
+    }
+    if args.panel_tilt:
+        query.update(
+            hourly="global_tilted_irradiance",
+            tilt=args.panel_tilt,
+            azimuth=args.panel_azimuth - 180,
+        )
+    return query
+
+
+def solar_budget(args, hourly, now):
+    """Integrate hourly mean flux over [now, now + 24h), clipping both ends."""
+    end = now + 86400
+    stamp = (int(now // 3600) + 1) * 3600
+    ratio = args.solar_load_ratio
+    if args.panel_watts and args.panel_yield and args.load_watts:
+        ratio = args.panel_watts * args.panel_yield / args.load_watts
+    resource = balance = drawdown = peak = 0.0
+    result = {"solar_forecast_valid": 0}
+    if not isinstance(hourly, dict):
+        return result
+    while stamp - 3600 < end:
+        flux = hourly.get(str(stamp))
+        if not nonnegative(flux):
+            return {"solar_forecast_valid": 0}
+        hours = (min(stamp, end) - max(stamp - 3600, now)) / 3600
+        output = ratio * flux / 1000
+        result.setdefault("solar_output_load_ratio", output)
+        resource += hours * flux / 1000
+        balance += hours * (output - 1)
+        peak = max(peak, balance)
+        drawdown = max(drawdown, peak - balance)
+        stamp += 3600
+    result.update(
+        solar_forecast_valid=1,
+        solar_peak_sun_hours=resource,
+        solar_balance_load_hours=balance,
+        solar_storage_load_hours=drawdown,
+        solar_break_even_sun_hours=24 / ratio,
+    )
+    if args.load_watts:
+        result.update(
+            solar_effective_peak_watts=ratio * args.load_watts,
+            solar_output_watts=result["solar_output_load_ratio"] * args.load_watts,
+            solar_energy_wh=resource * ratio * args.load_watts,
+            solar_balance_wh=balance * args.load_watts,
+        )
+        if args.battery_ah and args.battery_volts and args.battery_usable:
+            usable = args.battery_ah * args.battery_volts * args.battery_usable
+            result.update(
+                battery_usable_wh=usable,
+                solar_storage_margin_wh=usable - drawdown * args.load_watts,
+            )
+    return result
+
+
 def forecast_request(args):
     """Build (url, headers, body) for the configured forecast provider."""
     if args.forecast_provider == "open-meteo":
@@ -533,6 +691,7 @@ def forecast_request(args):
                 "daily": "shortwave_radiation_sum",
                 "forecast_days": args.forecast_days,
                 "timezone": "UTC",
+                **(solar_query(args) if getattr(args, "solar_monitor", False) else {}),
             }
         )
         return ("%s?%s" % (base, query), {}, None)
@@ -580,8 +739,16 @@ def save_json_cache(path, obj):
     parent = os.path.dirname(path)
     if parent and not os.path.exists(parent):
         os.makedirs(parent, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as cache:
-        cache.write(json.dumps(obj))
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=parent or ".", delete=False
+    ) as cache:
+        try:
+            json.dump(obj, cache)
+            cache.close()
+            os.replace(cache.name, path)
+        finally:
+            if os.path.exists(cache.name):
+                os.unlink(cache.name)
 
 
 def forecast_status(args, factor, age, cache, outcome):
@@ -604,6 +771,8 @@ def forecast_status(args, factor, age, cache, outcome):
         key = provider.replace("-", "_")
         status["forecast_source_" + key] = int(provider == args.forecast_provider)
         status["forecast_errors_" + key] = errors.get(provider, 0)
+    if getattr(args, "solar_monitor", False) and age is not None:
+        status["_hourly"] = cache.get("hourly")
     return status
 
 
@@ -620,6 +789,46 @@ def record_forecast_error(args, cache):
     return cache
 
 
+def forecast_cache(args, query, now):
+    """Reject future and incompatible snapshots before applying their duty scale."""
+    cache = load_json_cache(args.forecast_cache)
+    identity = hashlib.sha256(
+        json.dumps(
+            [
+                args.forecast_provider,
+                query or [args.latitude, args.longitude],
+                getattr(args, "forecast_days", None),
+                getattr(args, "forecast_url", ""),
+            ]
+        ).encode()
+    ).hexdigest()
+    empty = {"identity": identity, "ts": 0}
+    if (
+        not isinstance(cache, dict)
+        or not nonnegative(cache.get("ts"))
+        or cache["ts"] > now
+    ):
+        return empty
+    if cache.get("identity", None if query else identity) != identity:
+        return empty
+    if cache.get("provider", args.forecast_provider) != args.forecast_provider:
+        return empty
+    if not query and (
+        cache.get("lat", args.latitude) != args.latitude
+        or cache.get("lon", args.longitude) != args.longitude
+    ):
+        return empty
+    errors = cache.get("errors", {})
+    if not isinstance(errors, dict) or not all(nonnegative(n) for n in errors.values()):
+        return empty
+    if "factor" in cache and (not nonnegative(cache["factor"]) or cache["factor"] > 1):
+        return empty
+    cache["identity"] = identity
+    cache.pop("lat", None)
+    cache.pop("lon", None)
+    return cache
+
+
 def update_forecast(args, now=None, fetcher=fetch_forecast):
     """Return (light_factor, status), honouring cache + fail-sleepy semantics.
 
@@ -632,29 +841,50 @@ def update_forecast(args, now=None, fetcher=fetch_forecast):
     """
     if now is None:
         now = time.time()
-    cache = load_json_cache(args.forecast_cache)
-    if cache and "factor" in cache:
+    query = solar_query(args) if getattr(args, "solar_monitor", False) else {}
+    cache = forecast_cache(args, query, now)
+    if "factor" in cache:
         age = now - cache.get("ts", 0)
-        if age < args.forecast_refresh_hours * 3600:
+        if age < min(args.forecast_refresh_hours, args.forecast_max_age_hours) * 3600:
             return cache["factor"], forecast_status(
                 args, cache["factor"], age, cache, "cache"
             )
     try:
-        daily = FORECAST_PARSERS[args.forecast_provider](fetcher(args))
+        payload = fetcher(args)
+        daily = FORECAST_PARSERS[args.forecast_provider](payload)[: args.forecast_days]
+        if (
+            not daily
+            or not any(value is not None for value in daily)
+            or any(
+                value is not None and (value < 0 or not math.isfinite(value))
+                for value in daily
+            )
+        ):
+            raise ValueError("invalid forecast radiation")
         when = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).date()
         factor = forecast_light_factor(daily, when, args.latitude)
         new_cache = {
             "ts": now,
             "provider": args.forecast_provider,
-            "lat": args.latitude,
-            "lon": args.longitude,
+            "identity": cache["identity"],
             "factor": factor,
             "daily_ghi": daily,
             "errors": (cache or {}).get("errors", {}),
         }
+        if query and isinstance(payload.get("hourly"), dict):
+            hourly = payload["hourly"]
+            times = hourly.get("time", [])
+            flux = hourly.get(query["hourly"], [])
+            if (
+                isinstance(times, list)
+                and isinstance(flux, list)
+                and all(type(t) is int for t in times)
+                and len(times) == len(flux) == len(set(times))
+            ):
+                new_cache["hourly"] = {str(t): v for t, v in zip(times, flux)}
         save_json_cache(args.forecast_cache, new_cache)
         return factor, forecast_status(args, factor, 0.0, new_cache, "live")
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         cache = record_forecast_error(args, cache)
         if "factor" in cache:
             age = now - cache.get("ts", 0)
@@ -666,11 +896,11 @@ def update_forecast(args, now=None, fetcher=fetch_forecast):
 
 
 def forecast_enabled(args):
-    """True when forecast scaling is opted in (a scale and a real provider)."""
+    """Fetch for either energy monitoring or forecast duty scaling."""
     return (
-        getattr(args, "forecast_duty_scale", 1.0) < 1.0
-        and getattr(args, "forecast_provider", "none") != "none"
-    )
+        getattr(args, "solar_monitor", False)
+        or getattr(args, "forecast_duty_scale", 1.0) < 1.0
+    ) and getattr(args, "forecast_provider", "none") != "none"
 
 
 def ntp_synchronized(runner=subprocess.run):
@@ -725,6 +955,112 @@ def firmware_diagnostics(args, sender):
         "firmware_version": response["version"],
         **{metric: response[key] for key, metric in DIAGNOSTICS.items()},
     }
+
+
+def history_records(args, command, limit):
+    """Read a bounded newest-first ring through the normal JSON command log."""
+    records = []
+    for index in range(limit):
+        record = checked_reply({"command": command, "index": index}, args, send_command)
+        count = record.get("count")
+        if (
+            not valid_fields(record, "count", "index")
+            or not index < count <= limit
+            or record.get("index") != index
+            or (records and count != records[0]["count"])
+        ):
+            return []
+        records.append(record)
+        if len(records) == count:
+            break
+    return records
+
+
+def valid_fields(record, *keys):
+    """Check unsigned integer fields from the serial protocol."""
+    return all(
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 0 <= value <= 0xFFFFFFFF
+        for value in map(record.get, keys)
+    )
+
+
+def off_voltage_metrics(records, seq):
+    """Weight hourly means by sample count, skipping empty hours."""
+    if not records:
+        return {}
+    sampled = []
+    for index, record in enumerate(records):
+        if (
+            not valid_fields(
+                record, "seq", "offsetSeconds", "samples", "minMv", "meanMv", "maxMv"
+            )
+            or record["seq"] != seq
+            or record["offsetSeconds"] + index * 3600 != records[0]["offsetSeconds"]
+            or not record["minMv"] <= record["meanMv"] <= record["maxMv"] <= 65535
+        ):
+            return {}
+        if record["samples"]:
+            sampled.append(record)
+    count = sum(v["samples"] for v in sampled)
+    if not count:
+        return {}
+    return {
+        "off_voltage_ok": 1,
+        "off_voltage_samples": count,
+        "off_voltage_min_volts": min(v["minMv"] for v in sampled) / 1000,
+        "off_voltage_mean_volts": sum(v["meanMv"] * v["samples"] for v in sampled)
+        / (1000 * count),
+        "off_voltage_max_volts": max(v["maxMv"] for v in sampled) / 1000,
+    }
+
+
+def history_metrics(args):
+    """Summarize the last completed power cycle independently of the RTC."""
+    unavailable = {"history_ok": 0, "off_voltage_ok": 0}
+    events = history_records(args, "gethistory", 16)
+    if (
+        not events
+        or events[0].get("kind") != "on"
+        or not valid_fields(events[0], "seq")
+        or len(events) != min(events[0]["seq"], 16)
+    ):
+        return unavailable
+    head = events[0]
+    for index, event in enumerate(events):
+        if not valid_fields(event, "seq", "seconds", "unixtime"):
+            return unavailable
+        seq = head["seq"] - index
+        kind = "boot" if seq == 1 else "off" if seq % 2 else "on"
+        if event["seq"] != seq or event.get("kind") != kind:
+            return unavailable
+    metrics = {
+        "history_ok": 1,
+        "history_seq": head["seq"],
+        "last_power_on_unixtime": head["unixtime"],
+        "off_voltage_ok": 0,
+    }
+    if events[1]["kind"] == "boot":
+        return metrics
+    off = events[1]
+    metrics.update(
+        last_power_off_unixtime=off["unixtime"],
+        last_on_seconds=off["seconds"],
+        last_off_seconds=head["seconds"],
+    )
+    duration = off["seconds"] + head["seconds"]
+    if duration:
+        metrics["last_cycle_duty"] = off["seconds"] / duration
+    metrics.update(
+        off_voltage_metrics(history_records(args, "getvoltage", 24), off["seq"])
+    )
+    latest = checked_reply({"command": "gethistory", "index": 0}, args, send_command)
+    if any(
+        latest.get(key) != head[key] for key in ("seq", "kind", "unixtime", "seconds")
+    ):
+        return unavailable
+    return metrics
 
 
 def rtc_command(command, args, sender):
@@ -861,6 +1197,69 @@ def safe_sync_rtc(args):
         return None
 
 
+class ForecastState:
+    """Track the origin time of a cached forecast across polls."""
+
+    def __init__(self):
+        self.factor = 1.0
+        self.telemetry = {}
+        self.hourly = None
+        self.origin = None
+        self.refresh_at = 0
+
+    def refresh(self, args, now):
+        """Schedule a cache hit relative to the original fetch."""
+        self.factor, self.telemetry = update_forecast(args, now=now)
+        self.hourly = self.telemetry.pop("_hourly", None)
+        age = self.telemetry.get("forecast_age_seconds", -1)
+        self.origin = now - age if age >= 0 else None
+        refresh = args.forecast_refresh_hours * 3600
+        self.refresh_at = now + refresh
+        if self.origin is not None and not self.telemetry.get("forecast_fetch_error"):
+            self.refresh_at = self.origin + min(
+                refresh, args.forecast_max_age_hours * 3600
+            )
+
+    def poll(self, args, now):
+        """Refresh on schedule and expire a failed fallback between fetches."""
+        limit = args.forecast_max_age_hours * 3600
+        if now >= self.refresh_at or (self.origin is not None and now < self.origin):
+            self.refresh(args, now)
+        if self.origin is not None:
+            age = now - self.origin
+            if age >= limit:
+                self.factor = 1.0
+                self.origin = self.hourly = None
+                age = -1
+            self.telemetry.update(forecast_age_seconds=age, forecast_factor=self.factor)
+        if args.solar_monitor:
+            budget = solar_budget(args, self.hourly, now)
+            log_json(args.log, {**self.telemetry, **budget}, args.prometheus)
+
+
+def sensor_sample(args):
+    """Only complete awake measurement windows can drive sleep decisions."""
+    try:
+        summary, error = send_command({"command": "sensors"}, args)
+    except SerialException:
+        return None
+    response = (summary or {}).get("response", {})
+    if error != "" or response.get("command") != "sensors":
+        return None
+    if not response.get("meanValid", True) or not response.get("powerState", True):
+        return None
+    if (
+        not all(nonnegative(response.get(k)) for k in (MEAN_C, MEAN_V))
+        or not response[MEAN_V]
+    ):
+        return None
+    return {
+        MEAN_C: response[MEAN_C],
+        MEAN_V: response[MEAN_V],
+        "cputempc": summary["cputempc"],
+    }
+
+
 def loop(args):
     """Event loop."""
 
@@ -871,9 +1270,9 @@ def loop(args):
     sample_count = 0
     window_stats = defaultdict(list)
     window_diffs = {}
-    forecast_factor = 1.0
-    forecast_telemetry = {}
-    next_forecast = 0
+    forecast = ForecastState()
+    if args.power_history:
+        log_json(args.log, history_metrics(args), args.prometheus)
     history_max_age = args.voltage_history_max_age_hours * 3600
     voltage_history = prune_voltage_history(
         load_json_cache(args.voltage_history) or [], time.time(), history_max_age
@@ -885,68 +1284,56 @@ def loop(args):
         if args.rtc_sync and time.time() >= next_rtc_sync:
             safe_sync_rtc(args)
             next_rtc_sync = time.time() + args.rtc_sync_interval_mins * 60
-        if forecast_enabled(args) and time.time() >= next_forecast:
-            forecast_factor, forecast_telemetry = update_forecast(args)
-            next_forecast = time.time() + args.forecast_refresh_hours * 3600
-        summary = None
-        try:
-            summary, command_error = send_command({"command": "sensors"}, args)
-        except SerialException:
-            pass
-        if summary and not command_error:
-            response = summary.get("response", None)
-            if response:
-                sample_count += 1
-                for stat in (MEAN_C, MEAN_V):
-                    window_stats[stat].append(response[stat])
-                for stat in ("cputempc",):
-                    window_stats[stat].append(summary[stat])
-                for stat in window_stats:
-                    window_stats[stat] = window_stats[stat][-(args.window_samples) :]
-                    if len(window_stats[stat]) > 1:
-                        window_diffs[stat] = mean_diff(window_stats[stat])
-                now = time.time()
-                voltage_history = prune_voltage_history(
-                    voltage_history + [[now, response[MEAN_V]]], now, history_max_age
+        if forecast_enabled(args):
+            forecast.poll(args, time.time())
+        response = sensor_sample(args)
+        if response:
+            sample_count += 1
+            for stat, value in response.items():
+                window_stats[stat].append(value)
+            for stat in window_stats:
+                window_stats[stat] = window_stats[stat][-(args.window_samples) :]
+                if len(window_stats[stat]) > 1:
+                    window_diffs[stat] = mean_diff(window_stats[stat])
+            now = time.time()
+            voltage_history = prune_voltage_history(
+                voltage_history + [[now, response[MEAN_V]]], now, history_max_age
+            )
+            trend = voltage_trend(voltage_history, args.charge_min_span_mins * 60)
+            charging = charging_state(trend, args.charge_trend_threshold, charging)
+            if window_diffs and sample_count >= args.window_samples:
+                soc = calc_soc(response[MEAN_V], args)
+                seasonal_scale = seasonal_duty_scale(args)
+                cloud_scale = forecast_duty_scale(args, forecast.factor)
+                charge_scale = charging_duty_scale(args, charging)
+                duty = policy_duty(
+                    soc, args, (seasonal_scale, cloud_scale, charge_scale)
                 )
-                trend = voltage_trend(voltage_history, args.charge_min_span_mins * 60)
-                charging = charging_state(trend, args.charge_trend_threshold, charging)
-                if window_diffs and sample_count >= args.window_samples:
-                    soc = calc_soc(response[MEAN_V], args)
-                    seasonal_scale = seasonal_duty_scale(args)
-                    cloud_scale = forecast_duty_scale(args, forecast_factor)
-                    charge_scale = charging_duty_scale(args, charging)
-                    duty = policy_duty(
-                        soc, args, (seasonal_scale, cloud_scale, charge_scale)
+                window_summary = {
+                    "window_diffs": window_diffs,
+                    "soc": soc,
+                    "duty": duty,
+                    "charging": charging,
+                    "seasonal_duty_scale": seasonal_scale,
+                    "forecast_duty_scale": cloud_scale,
+                    "charging_duty_scale": charge_scale,
+                }
+                if trend is not None:
+                    window_summary["voltage_trend"] = trend
+                if forecast_enabled(args):
+                    window_summary.update(forecast.telemetry)
+                log_json(args.log, window_summary, args.prometheus)
+                # persisted here so the pre-sleep sample survives the poweroff
+                try:
+                    save_json_cache(args.voltage_history, voltage_history)
+                except OSError:
+                    pass
+                if args.sleepscript and (sample_count % args.window_samples == 0):
+                    duration = sleep_duty_seconds(
+                        duty, args.minsleepmins, args.maxsleepmins
                     )
-                    window_summary = {
-                        "window_diffs": window_diffs,
-                        "soc": soc,
-                        "duty": duty,
-                        "charging": charging,
-                        "seasonal_duty_scale": seasonal_scale,
-                        "forecast_duty_scale": cloud_scale,
-                        "charging_duty_scale": charge_scale,
-                    }
-                    if trend is not None:
-                        window_summary["voltage_trend"] = trend
-                    if forecast_enabled(args):
-                        window_summary.update(forecast_telemetry)
-                    log_json(args.log, window_summary, args.prometheus)
-
-                    # persisted here so the pre-sleep sample survives the poweroff
-                    try:
-                        save_json_cache(args.voltage_history, voltage_history)
-                    except OSError:
-                        pass
-
-                    if args.sleepscript and (sample_count % args.window_samples == 0):
-                        duration = sleep_duty_seconds(
-                            duty, args.minsleepmins, args.maxsleepmins
-                        )
-                        if duration and snooze(args, duration):
-                            sys.exit(0)
-
+                    if duration and snooze(args, duration):
+                        sys.exit(0)
         time.sleep(args.polltime)
 
 
@@ -1049,8 +1436,7 @@ def parse_args(argv=None):
         "--fullvoltage",
         default=13.3,
         type=float,
-        help="voltage at which the battery is considered full (the "
-        "lightest-day value when --winter-fullvoltage is set)",
+        help="voltage considered full for the linear SOC curve",
     )
     parser.add_argument(
         "--winter-duty-scale",
@@ -1063,13 +1449,13 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         "--latitude",
-        default=0.0,
+        default=None,
         type=float,
         help="site latitude in degrees (negative south) for --winter-duty-scale",
     )
     parser.add_argument(
         "--longitude",
-        default=0.0,
+        default=None,
         type=float,
         help="site longitude in degrees (negative west) for the solar forecast",
     )
@@ -1195,7 +1581,9 @@ def parse_args(argv=None):
         type=float,
         help="minutes between RTC syncs",
     )
+    solar_options(parser)
     main_args = override_args(parser.parse_args(argv))
+    validate_solar(main_args, parser)
     if not (
         isinstance(main_args.minsleepmins, int)
         and isinstance(main_args.maxsleepmins, int)
@@ -1219,11 +1607,13 @@ def parse_args(argv=None):
             main_args.battery_cells > 0
         ), "--battery-chemistry requires --battery-cells"
     if main_args.winter_duty_scale < 1.0:
-        assert main_args.latitude, "--winter-duty-scale requires --latitude"
+        assert main_args.latitude is not None, "--winter-duty-scale requires --latitude"
     if forecast_enabled(main_args) and main_args.forecast_provider == "metservice":
         assert (
             main_args.forecast_key
         ), "--forecast-provider metservice requires --forecast-key"
+    main_args.latitude = main_args.latitude or 0.0
+    main_args.longitude = main_args.longitude or 0.0
     return main_args
 
 
