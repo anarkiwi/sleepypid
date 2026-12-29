@@ -2,42 +2,51 @@ name: arduino-test
 on:
   push:
     branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   pull_request:
+permissions:
+  contents: read
 jobs:
   tests:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-      - name: Install
+      - name: Check formatting and build firmware
+        run: docker build --target firmware --output type=local,dest=dist .
+      - name: Package release assets
         run: |
-          sudo apt-get update && sudo apt-get -qyf install wget unzip
-          wget -O/tmp/ide.zip https://downloads.arduino.cc/arduino-ide/arduino-ide_2.3.2_Linux_64bit.zip
-          unzip /tmp/ide.zip
-          find arduino-ide* -name python3 -exec ln -sf $(which python3) {} \;
-          mkdir ~/bin
-          ln -s ~/arduino*/arduino-ide ~/bin/arduino
-          PATH=~/bin:$PATH curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | BINDIR=~/bin sh
-          mkdir -p ~/.arduino15/packages
-          PATH=~/bin:$PATH arduino-cli config init
-          PATH=~/bin:$PATH arduino-cli core update-index
-          PATH=~/bin:$PATH arduino-cli core install arduino:avr
-          PATH=~/bin:$PATH arduino-cli lib update-index
-          PATH=~/bin:$PATH arduino-cli lib install "Sleepy Pi 2"
-          PATH=~/bin:$PATH arduino-cli lib install PCF8523
-          PATH=~/bin:$PATH arduino-cli lib install Time
-          PATH=~/bin:$PATH arduino-cli lib install LowPower_LowPowerLab
-          PATH=~/bin:$PATH arduino-cli lib install ArduinoJson
-          PATH=~/bin:$PATH arduino-cli lib install CRC32
-      - name: Check formatting
-        run: |
-          pip install clang-format
-          clang-format --dry-run --Werror --style=LLVM sleepypi/sleepypi.ino
-      - name: Compile Sketch
-        run: PATH=~/bin:$PATH arduino-cli compile --fqbn arduino:avr:fio sleepypi/sleepypi.ino
+          tar -czf dist/sleepypid.tar.gz requirements.txt sleepypid.service LICENSE -C sleepypid sleepypid.py
+          cd dist
+          sha256sum sleepypi.hex sleepypid.tar.gz > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          tar -tzf sleepypid.tar.gz
+      - uses: actions/upload-artifact@v7
+        if: github.ref_type == 'tag'
+        with:
+          name: release
+          path: dist/
+          if-no-files-found: error
   python-test:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.ref_type == 'tag'
     uses: ./.github/workflows/python-test.yml
+  release:
+    if: github.ref_type == 'tag'
+    needs: [tests, python-test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --generate-notes sleepypid.tar.gz sleepypi.hex SHA256SUMS
   ci:
     if: always()
     needs: [tests, python-test]
