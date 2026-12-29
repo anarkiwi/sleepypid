@@ -52,7 +52,7 @@ port=/dev/cu.usbserial-EXAMPLE
 "$cli" upload --fqbn arduino:avr:fio --port "$port" --input-file sleepypi.hex --verify
 ```
 
-Firmware 1.1.0 accepts the existing daemon's serial commands and reads
+Firmware 1.2.0 accepts the existing daemon's serial commands and reads
 legacy EEPROM settings. You can flash it first and upgrade the daemon later.
 Leave scheduled shutdown disabled until the new daemon and
 [RTC setup](docs/rtc.md) are verified.
@@ -63,6 +63,8 @@ followed by Enter. Check the version, cutoff, restart voltage and shutdown
 current against your battery configuration. Press Ctrl-C to exit,
 disconnect both USB cables and remove the adapter before fitting the SleepyPi
 to the Raspberry Pi.
+
+See [RAM history](docs/rtc.md#ram-history) for power events and off-time voltage readings.
 
 ## Flash from source in the Arduino IDE
 

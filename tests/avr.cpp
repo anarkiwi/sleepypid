@@ -94,6 +94,9 @@ int main(int argc, char **argv) {
   avr_raise_irq(alarm, 1);
   avr_raise_irq(avr_io_getirq(cpu, AVR_IOCTL_ADC_GETIRQ, ADC_IRQ_ADC6), 1450);
   avr_raise_irq(avr_io_getirq(cpu, AVR_IOCTL_ADC_GETIRQ, ADC_IRQ_ADC7), 600);
+  uint8_t initial[1024];
+  avr_eeprom_desc_t snapshot{initial, 0, sizeof(initial)};
+  avr_ioctl(cpu, AVR_IOCTL_EEPROM_GET, &snapshot);
   line();
   line();
   std::string cmd;
@@ -135,6 +138,11 @@ int main(int argc, char **argv) {
       now += std::stoul(cmd.substr(8));
       memcpy(cpu->data + clockAddress, &now, 4);
       run(10);
+    } else if (cmd == "check-eeprom") {
+      uint8_t current[sizeof(initial)];
+      avr_eeprom_desc_t ee{current, 0, sizeof(current)};
+      avr_ioctl(cpu, AVR_IOCTL_EEPROM_GET, &ee);
+      assert(!memcmp(initial, current, sizeof(initial)));
     } else if (cmd.rfind("eeprom ", 0) == 0) {
       uint8_t buf[1024];
       size_t len = (cmd.size() - 7) / 2;

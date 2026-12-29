@@ -127,6 +127,113 @@ class Firmware(unittest.TestCase):
         self.boot()
         self.assertEqual(self.query("getconfig")["shutdownRpiCurrent"], 350)
 
+    def reject_index(self, command, index):
+        """Require missing history to be reported explicitly."""
+        self.send(json.dumps({"command": command, "index": index}))
+        self.assertTrue(json.loads(self.sim.stdout.readline())["error"])
+
+    def test_boot_history(self):
+        """Start with a single boot record and no saved voltage buckets."""
+        boot = self.query("gethistory")
+        self.assertEqual(boot["kind"], "boot")
+        self.assertEqual(boot["seq"], 1)
+        self.assertEqual(boot["capacity"], 16)
+        self.assertEqual(boot["unixtime"], 1767225600)
+        self.assertEqual(boot["seconds"], 0)
+        self.reject_index("gethistory", 1)
+        self.reject_index("gethistory", -1)
+        self.reject_index("getvoltage", 0)
+
+    def test_power_history(self):
+        """Associate off-voltage buckets with rail transitions through an RTC outage."""
+        for _ in range(12):
+            self.send("advance 5000")
+        high = self.query("sensors")["supplyVoltage"] * 1000
+        self.query("snooze", duration=90)
+        self.assertEqual(self.query("gethistory")["kind"], "on")
+        self.send("advance 90000")
+        self.assertFalse(self.query("sensors")["powerState"])
+        off = self.query("gethistory")
+        self.assertEqual((off["kind"], off["seq"]), ("off", 3))
+        self.assertGreaterEqual(off["seconds"], 90)
+        self.reject_index("getvoltage", 0)
+
+        for _ in range(2):
+            self.send("advance 5000")
+        self.send("low")
+        self.send("advance 5000")
+        low = self.query("sensors")["supplyVoltage"] * 1000
+        self.assertLess(low, high)
+        self.send("advance 3585000")
+        hour = self.query("getvoltage")
+        self.assertEqual(hour["seq"], off["seq"])
+        self.assertEqual(hour["capacity"], 24)
+        self.assertEqual(hour["seconds"], 3600)
+        self.assertEqual(hour["samples"], 3)
+        self.assertAlmostEqual(hour["minMv"], low, delta=1)
+        self.assertAlmostEqual(hour["maxMv"], high, delta=1)
+        self.assertAlmostEqual(hour["meanMv"], (high * 2 + low) / 3, delta=1)
+        self.send("offline")
+        self.send("advance 5000")
+        self.send("alarm")
+        self.assertTrue(self.query("sensors")["powerState"])
+        partial = self.query("getvoltage")
+        self.assertEqual(partial["seq"], off["seq"])
+        self.assertEqual(partial["samples"], 2)
+        self.assertGreaterEqual(partial["seconds"], 5)
+        for key in ("minMv", "meanMv", "maxMv"):
+            self.assertAlmostEqual(partial[key], low, delta=1)
+        self.assertEqual(self.query("getvoltage", index=1)["samples"], 3)
+        self.reject_index("getvoltage", 2)
+        self.reject_index("getvoltage", -1)
+        on = self.query("gethistory")
+        self.assertEqual(on["kind"], "on")
+        self.assertEqual(on["unixtime"], 0)
+        self.assertEqual(on["seq"], off["seq"] + 1)
+        self.assertGreaterEqual(on["seconds"], 3605)
+        self.assertEqual(self.query("gethistory", index=1)["kind"], "off")
+        self.send("check-eeprom")
+        self.send("reset")
+        self.boot()
+        self.assertEqual(self.query("gethistory")["seq"], 1)
+        self.reject_index("gethistory", 1)
+        self.reject_index("getvoltage", 0)
+
+    def test_voltage_wrap(self):
+        """Keep the latest day of completed off hours until the next shutdown."""
+        self.connect(sleepypid)
+        self.send("low")
+        self.send("advance 5000")
+        for _ in range(25):
+            self.send("advance 3600000")
+        newest = self.query("getvoltage")
+        self.assertEqual(newest["count"], 24)
+        self.assertEqual(newest["offsetSeconds"], 24 * 3600)
+        self.assertEqual(newest["samples"], 1)
+        self.assertEqual(self.query("getvoltage", index=23)["offsetSeconds"], 3600)
+        self.reject_index("getvoltage", 24)
+        self.send("button")
+        self.assertEqual(self.query("getvoltage")["offsetSeconds"], 25 * 3600)
+        self.send("advance 1000")
+        self.send("button")
+        self.reject_index("getvoltage", 0)
+
+    def test_history_wrap(self):
+        """The oldest retained transition follows the newest across ring wrap."""
+        start = self.query("gethistory")
+        capacity = start["capacity"]
+        self.assertEqual(capacity, 16)
+        for _ in range(capacity + 1):
+            self.send("button")
+            self.send("advance 1000")
+        self.assertEqual(self.query("gethistory")["seq"], start["seq"] + capacity + 1)
+        self.assertEqual(
+            self.query("gethistory", index=capacity - 1)["seq"], start["seq"] + 2
+        )
+        self.reject_index("gethistory", capacity)
+        self.send("check-eeprom")
+        self.assertEqual(self.query("gethistory")["kind"], "on")
+
     def test_transactions(self):
         """Verify cancellation, alarm interrupts and RTC polling."""
         self.connect(sleepypid)
