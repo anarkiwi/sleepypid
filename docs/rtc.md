@@ -92,3 +92,26 @@ configured prefix.
 | `watchdog_resets_total`, `brownout_resets_total` | Reset counts retained while SRAM survives, cleared on power-on |
 | `reset_cause` | AVR reset flags, with the watchdog bit for a Timer1 restart |
 | `config_crc_valid` | Valid saved settings loaded or committed |
+
+## RAM history
+
+Firmware 1.2.0 keeps both histories in controller RAM. They survive Pi power
+cycles while the controller remains powered and clear on controller reset or
+power loss. Only configuration uses EEPROM. The daemon does not collect these
+records automatically.
+
+Send either JSON command over serial at 9600 baud. Index 0 (the default)
+selects the newest record. Read through `count - 1` for older entries.
+Missing records return an error.
+
+- `{"command":"gethistory","index":0}` returns one of the last 16 events.
+  `kind` is `boot`, `on` or `off`. `seq` starts at 1 on controller boot.
+  `unixtime` is zero if the RTC is unavailable. `seconds` measures time in
+  the previous power state independently of the RTC.
+- `{"command":"getvoltage","index":0}` returns one of the last 24 hourly
+  summaries for the most recent off period. `seq` identifies its boot or
+  off event. `offsetSeconds` is the start relative to that event and
+  `seconds` is the interval length. Five-second samples supply `minMv`,
+  `meanMv` and `maxMv` in millivolts. Ignore these values when `samples`
+  is zero. Power-on closes a sampled partial hour. The next power-off
+  starts a new history.

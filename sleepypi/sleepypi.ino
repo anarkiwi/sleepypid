@@ -72,7 +72,8 @@ volatile bool gotAlarm, pressed;
 uint32_t alarmUnixtime, txid, requestedSeconds, actualSeconds;
 uint32_t lastPollTime, snoozeTime, lastButtonTime, rtcErrors, alarmFallbacks;
 bool configValid, discarding;
-StaticJsonDocument<448> doc;
+// Sensor reply with the command, telemetry keys and response envelope.
+StaticJsonDocument<JSON_OBJECT_SIZE(15) + 208> doc;
 
 using Error = const __FlashStringHelper *;
 struct Record;
@@ -112,13 +113,6 @@ void supervise() {
 void buttonISR() { pressed = true; }
 void alarmISR() { gotAlarm = true; }
 
-void setPower(bool on) {
-  lastSetPowerTime = millis();
-  powerState = on;
-  SleepyPi.enablePiPower(on);
-  SleepyPi.enableExtPower(on);
-}
-
 bool rtcRead(byte reg, byte *data, byte count) {
   Wire.beginTransmission(PCF8523_ADDRESS);
   Wire.write(reg);
@@ -154,6 +148,127 @@ bool rtcTime(uint32_t &epoch, bool &running, bool &batteryLow) {
   epoch = DateTime(2000 + data[9], data[8], data[6], data[5], data[4], data[3])
               .unixtime();
   return true;
+}
+
+// Sequence 1 is boot with the rails off. Actual rail changes alternate
+// thereafter.
+struct Transition {
+  uint32_t epoch, seconds;
+};
+constexpr byte transitionCapacity = 16;
+Transition transitions[transitionCapacity];
+uint32_t transitionSeq, stateSeconds, stateTick;
+
+struct Voltage {
+  uint16_t low, high, mean, count;
+};
+constexpr byte voltageCapacity = 24;
+constexpr uint32_t hourMs = 3600000UL;
+Voltage voltages[voltageCapacity], bucket;
+uint32_t bucketStart, sumMv, bucketNumber;
+uint16_t lastBucketSeconds;
+
+void finishBucket(uint16_t seconds) {
+  if (bucket.count)
+    bucket.mean = (sumMv + bucket.count / 2) / bucket.count;
+  voltages[bucketNumber++ % voltageCapacity] = bucket;
+  lastBucketSeconds = seconds;
+  bucket = {};
+  sumMv = 0;
+}
+
+void advanceHistory(uint32_t now) {
+  uint32_t elapsed = now - stateTick;
+  if (elapsed >= 1000) {
+    uint32_t seconds = elapsed / 1000;
+    stateSeconds += seconds;
+    stateTick += seconds * 1000;
+  }
+  if (!powerState && now - bucketStart >= hourMs) {
+    uint32_t hours = (now - bucketStart) / hourMs;
+    bucketStart += hours * hourMs;
+    if (hours > voltageCapacity) {
+      bucketNumber += hours - voltageCapacity;
+      hours = voltageCapacity;
+      bucket = {};
+      sumMv = 0;
+    }
+    while (hours--)
+      finishBucket(3600);
+  }
+}
+
+void sampleOffVoltage(float voltage) {
+  uint16_t mv = uint16_t(voltage * 1000 + 0.5f);
+  if (!bucket.count || mv < bucket.low)
+    bucket.low = mv;
+  if (mv > bucket.high)
+    bucket.high = mv;
+  sumMv += mv;
+  ++bucket.count;
+}
+
+void recordTransition(uint32_t now) {
+  Transition &event = transitions[transitionSeq++ % transitionCapacity];
+  bool running, low;
+  if (!rtcTime(event.epoch, running, low) || !running)
+    event.epoch = 0;
+  event.seconds = stateSeconds;
+  stateSeconds = 0;
+  stateTick = now;
+  if (powerState) {
+    if (bucket.count)
+      finishBucket((now - bucketStart) / 1000);
+  } else {
+    bucketStart = now;
+    bucketNumber = 0;
+    bucket = {};
+    sumMv = 0;
+  }
+}
+
+void setPower(bool on) {
+  if (powerState == on)
+    return;
+  lastSetPowerTime = millis();
+  advanceHistory(lastSetPowerTime);
+  powerState = on;
+  SleepyPi.enablePiPower(on);
+  SleepyPi.enableExtPower(on);
+  recordTransition(lastSetPowerTime);
+}
+
+Error handleHistory(bool voltage) {
+  byte capacity = voltage ? voltageCapacity : transitionCapacity;
+  uint32_t total = voltage ? bucketNumber : transitionSeq;
+  byte count = min(total, capacity);
+  if (doc.containsKey(F("index")) && !doc[F("index")].is<byte>())
+    return F("invalid index");
+  byte index = doc[F("index")];
+  if (index >= count)
+    return F("no record");
+  doc[F("index")] = index;
+  doc[F("count")] = count;
+  doc[F("capacity")] = capacity;
+  uint32_t number = total - index;
+  if (voltage) {
+    const Voltage &v = voltages[(number - 1) % voltageCapacity];
+    doc[F("seq")] = transitionSeq - powerState;
+    doc[F("offsetSeconds")] = (number - 1) * 3600UL;
+    doc[F("seconds")] = index ? 3600 : lastBucketSeconds;
+    doc[F("samples")] = v.count;
+    doc[F("minMv")] = v.low;
+    doc[F("meanMv")] = v.mean;
+    doc[F("maxMv")] = v.high;
+  } else {
+    const Transition &event = transitions[(number - 1) % transitionCapacity];
+    doc[F("seq")] = number;
+    doc[F("kind")] =
+        number == 1 ? F("boot") : (number & 1 ? F("off") : F("on"));
+    doc[F("unixtime")] = event.epoch;
+    doc[F("seconds")] = event.seconds;
+  }
+  return nullptr;
 }
 
 void disarm() {
@@ -211,7 +326,7 @@ void saveConfig(const configType &config) {
   configValid = true;
 }
 
-void loadConfig() {
+__attribute__((noinline)) void loadConfig() {
   for (byte index = 0; index < 2; ++index) {
     int address = slotAddress(index);
     if (EEPROM.read(address) != 0xa5)
@@ -411,7 +526,7 @@ Error handleSetConfig(float cutoff) {
   return handleGetConfig();
 }
 
-Error dispatch(float cutoff) {
+__attribute__((noinline)) Error dispatch(float cutoff) {
   const char *cmd = doc[F("command")];
   if (!cmd)
     return F("missing command");
@@ -433,6 +548,10 @@ Error dispatch(float cutoff) {
     return handleSnooze();
   if (!strcmp_P(cmd, PSTR("cancelsnooze")))
     return handleCancel();
+  if (!strcmp_P(cmd, PSTR("gethistory")))
+    return handleHistory(false);
+  if (!strcmp_P(cmd, PSTR("getvoltage")))
+    return handleHistory(true);
   if (!strcmp_P(cmd, PSTR("getdiag")))
     return handleDiag();
   if (!strcmp_P(cmd, PSTR("getlastsnooze"))) {
@@ -461,7 +580,7 @@ void handleCmd() {
   discarding = false;
   doc[F("error")] = error ? error : F("");
   doc[F("uptimems")] = millis();
-  doc[F("version")] = F("1.1.0");
+  doc[F("version")] = F("1.2.0");
   if (doc.overflowed())
     Serial.println(F("{\"error\":\"response too large\"}"));
   else {
@@ -480,6 +599,7 @@ void setup() {
   if (!SleepyPi.rtcInit(false))
     ++rtcErrors;
   SleepyPi.enableAlarm(false);
+  recordTransition(millis());
   attachInterrupt(buttonPin, buttonISR, FALLING);
   strcpy_P(cmdBuffer, PSTR("{\"command\":\"getconfig\"}"));
   handleCmd();
@@ -490,7 +610,7 @@ void setup() {
 #define RUNNING_MAX(x, y) x = max(x, y)
 #define RUNNING_MIN(x, y) x = min(x, y)
 
-void pollSample() {
+__attribute__((noinline)) void pollSample() {
   digitalWrite(statusLED, HIGH);
   if (++currentSample == sampleCount) {
     currentSample = 0;
@@ -602,11 +722,14 @@ void loop() {
   if (getCmd())
     handleCmd();
   uint32_t now = millis();
+  advanceHistory(now);
   bool poll = now - lastPollTime >= sampleInterval * 1000UL;
   if (request == Request::Snooze)
     checkWake(now, poll);
   if (poll) {
     pollSample();
+    if (!powerState)
+      sampleOffVoltage(sampleStats.supplyVoltage);
     lastPollTime = now;
   }
   checkButton(now);
