@@ -1503,6 +1503,56 @@ class LoopTestCase(LoggingTestCase):
             self.run_loop(args, sender, 2)
             self.assertEqual([c["command"] for c in sender.commands], ["sensors"] * 2)
 
+    def test_daylight_policy(self):
+        args = self.daemon_args(
+            "--daylight-priority",
+            "--latitude",
+            "0",
+            "--longitude",
+            "0",
+            "--window_samples",
+            "2",
+            "--no-rtc-sync",
+            "--sleepscript",
+            "/bin/true",
+        )
+        sender = FakeSender({"sensors": self.sensors(14)})
+        noon = datetime.datetime(
+            2026, 3, 20, 12, tzinfo=datetime.timezone.utc
+        ).timestamp()
+        with mock.patch.object(sleepypid.time, "time", return_value=noon):
+            _, mocks = self.run_loop(args, sender, 2, snooze={"return_value": False})
+            mocks["snooze"].assert_not_called()
+            self.assertEqual(read_log(self.log)[-1]["duty"], 100)
+        with mock.patch.object(sleepypid.time, "time", return_value=noon + 9 * 3600):
+            _, mocks = self.run_loop(args, sender, 2, snooze={"return_value": False})
+            mocks["snooze"].assert_called_once_with(args, args.maxsleepmins)
+        with mock.patch.object(sleepypid.time, "time", return_value=noon):
+            low = FakeSender({"sensors": self.sensors(args.shutdownvoltage)})
+            _, mocks = self.run_loop(args, low, 2, snooze={"return_value": False})
+            mocks["snooze"].assert_called_once_with(args, args.minsleepmins)
+        args.sleepscript = ""
+        with mock.patch.object(sleepypid.time, "time", return_value=noon + 9 * 3600):
+            _, mocks = self.run_loop(args, sender, 2, snooze={"return_value": False})
+            mocks["snooze"].assert_not_called()
+            self.assertEqual(
+                read_log(self.log)[-1]["planned_sleep_minutes"], args.maxsleepmins
+            )
+
+    def test_sunrise_cap(self):
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.daemon_args("--daylight-priority")
+        args = self.daemon_args(
+            "--daylight-priority", "--latitude", "0", "--longitude", "175"
+        )
+        day = 20000
+        rise, setting = sleepypid.daylight_bounds(day, 0, 175)
+        self.assertAlmostEqual((setting - rise) / 3600, 12, delta=0.2)
+        self.assertLess(rise, day * 86400)
+        self.assertEqual(sleepypid.night_sleep_minutes(args, rise - 3600), 45)
+        self.assertEqual(sleepypid.night_sleep_minutes(args, rise - 1500), 0)
+        self.assertEqual(sleepypid.night_sleep_minutes(args, setting + 60), 345)
+
     def test_monitor_only(self):
         args = self.daemon_args(
             "--no-rtc-sync",
