@@ -2,12 +2,14 @@
 
 import argparse
 from dataclasses import asdict
+from functools import lru_cache, partial
 import json
 from pathlib import Path
 
 import numpy as np
 from tqdm import tqdm
 import sleepypid
+from planner.reserve import fractions, solve, assumptions
 from planner.inputs import load_csv, timestamp
 from planner.model import drawdown, fit, integrals, intervals
 
@@ -24,25 +26,48 @@ def settings(path):
         raise ValueError(
             "need monitor-only daylight settings and a valid polling window"
         )
+    config = json.loads(Path(path).read_text(encoding="utf-8"))
+    args.reserve = config.get("reserve")
     return args
 
 
-def schedule(times, args, step):
+def decisions(args):
+    """Share solar decisions across replays of the same site."""
+
+    @lru_cache(maxsize=262144)
+    def lookup(now):
+        duration = sleepypid.night_sleep_minutes(args, now) * 60
+        if not duration:
+            return 0, None, False
+        day = int((now + args.longitude * 240) // 86400)
+        sunrise, _ = sleepypid.daylight_bounds(day, args.latitude, args.longitude)
+        return duration, day - int(now < sunrise), now >= sunrise
+
+    return lookup
+
+
+def schedule(times, args, step, delay=None, lookup=None):
     """Integrate planned rail-off seconds in each observation bin."""
+    lookup = lookup or decisions(args)
     window = args.window_samples * args.polltime
     start, end = int(times[0]), int(times[-1]) + step
     now = start + window
     edges = []
     while now < end:
-        duration = sleepypid.night_sleep_minutes(args, now) * 60
+        duration, night, evening = lookup(now)
+        if (
+            duration
+            and delay
+            and (evening or delay.night == night)
+            and delay.defer(now, night)
+        ):
+            duration = 0
         if duration > 2 * sleepypid.SHUTDOWN_TIMEOUT:
             edges.extend([now + 2 * sleepypid.SHUTDOWN_TIMEOUT, now + duration])
+            if delay:
+                delay.record(edges[-2:])
         now += duration + window
-    if not edges:
-        return np.zeros(len(times))
-    cumulative = np.repeat(np.cumsum(np.diff(edges)[::2]), 2)
-    cumulative = np.r_[0, cumulative[:-1]]
-    return np.diff(np.interp(np.r_[times, end], edges, cumulative)) / step
+    return fractions(edges, np.r_[times, end])
 
 
 def validation(ac, plane, left, right):
@@ -87,7 +112,20 @@ def evaluate(samples, args, marker, step, curve=None):
     checks = validation(ac, plane, left, right)
     model = fit(ac, plane, left, right)
     output = model.predict(ac, plane)
-    off = schedule(times, args, step)
+    extra = {}
+    if getattr(args, "reserve", None) is not None:
+        spec, extra["inferred_awake_watts"] = assumptions(args, model.plane_ratio)
+        off, extra["reserve"] = solve(
+            times,
+            output,
+            step,
+            spec,
+            args.polltime * args.window_samples,
+            partial(schedule, times, args, step, lookup=decisions(args)),
+        )
+    else:
+        off = schedule(times, args, step)
+        off[~np.isfinite(output)] = np.nan
     if curve:
         np.savetxt(
             curve,
@@ -98,6 +136,7 @@ def evaluate(samples, args, marker, step, curve=None):
             comments="",
         )
     return {
+        **extra,
         "calibration": asdict(model),
         "holdout": checks,
         **energy(output, off, step),
@@ -108,6 +147,10 @@ def energy(output, off, step):
     """Report storage extrema under unknown residual standby demand."""
     hours = step / 3600
     active = np.isfinite(output)
+    if not active.any():
+        raise ValueError("no solar coverage")
+    off = off[active]
+    output = output[active]
     result = {
         "covered_hours": float(active.sum() * hours),
         "uncovered_hours": float((~active).sum() * hours),
@@ -115,10 +158,6 @@ def energy(output, off, step):
         "scheduled_off_fraction": float(off.mean()),
         "always_on_storage_load_hours": drawdown((output - 1) * hours),
         "zero_off_load_storage_load_hours": drawdown((output - 1 + off) * hours),
-        "dark_gap_always_on_load_hours": drawdown((np.nan_to_num(output) - 1) * hours),
-        "dark_gap_zero_off_load_hours": drawdown(
-            (np.nan_to_num(output) - 1 + off) * hours
-        ),
     }
     return result
 
