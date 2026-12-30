@@ -21,6 +21,10 @@ Choose a calibration method. Omit unknown hardware values.
   hours and divide by 1000 for peak-sun-hours. Exclude missing data, load
   changes and shutdowns. Equal voltage can represent different stored
   energy, especially under charge. Validate on independent days.
+* For a tilted array, set `panel_tilt` and `panel_azimuth` and fit
+  `tilted_load_ratio` using irradiation in that plane over the same recovery
+  intervals. Refit after changing geometry. The horizontal reference can
+  remain configured for comparisons. Only the matching ratio is used.
 * With known hardware, supply `panel_watts`, `panel_yield` (net delivered
   fraction including losses) and `load_watts` (all equipment at the battery).
   Their effective ratio is watts times yield divided by load. This takes
@@ -46,6 +50,8 @@ actual production.
 | `solar_peak_sun_hours`, `solar_break_even_sun_hours` | Forecast resource and daily resource required to cover continuous demand. |
 | `solar_balance_load_hours` | Potential generation minus demand in hours of site load. |
 | `solar_storage_load_hours` | Largest drop from a running peak of cumulative energy balance, including a peak at the start. |
+| `solar_nameplate_output_watts`, `solar_nameplate_energy_wh` | Current hour and rolling day at nameplate rating scaled by irradiance, before losses. Requires only `panel_watts` in addition to a calibrated ratio. |
+| `battery_nominal_wh` | Nominal bank voltage times ampere-hours, before usable capacity limits. |
 | `solar_effective_peak_watts`, `solar_output_watts` | Effective peak and current forecast output with known load. |
 | `solar_energy_wh`, `solar_balance_wh` | Forecast generation and net balance with known load. |
 | `battery_usable_wh`, `solar_storage_margin_wh` | Usable capacity and its excess over the largest forecast drawdown. These assume a full starting pack. |

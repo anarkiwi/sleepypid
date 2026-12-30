@@ -1315,6 +1315,40 @@ class SolarTest(LoggingTestCase):
                 sleepypid.solar_budget(args, flux, 900), {"solar_forecast_valid": 0}
             )
 
+    def test_tilted_reference(self):
+        args = self.site(
+            "--panel-tilt", "30", "--panel-azimuth", "0", "--tilted-load-ratio", "6"
+        )
+        flux = {str(3600 * i): 500 for i in range(1, 25)}
+        result = sleepypid.solar_budget(args, flux, 0)
+        self.assertEqual(result["solar_output_load_ratio"], 3)
+        self.assertEqual(result["solar_break_even_sun_hours"], 4)
+
+    def test_tilted_reference_requires_tilt(self):
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.daemon_args(
+                "--solar-monitor",
+                "--latitude",
+                "0",
+                "--longitude",
+                "0",
+                "--tilted-load-ratio",
+                "6",
+            )
+
+    def test_nameplate_without_losses_or_load(self):
+        args = self.site(
+            "--panel-watts", "200", "--battery-volts", "12", "--battery-ah", "35"
+        )
+        flux = {str(3600 * i): 250 if i <= 6 else 0 for i in range(1, 25)}
+        result = sleepypid.solar_budget(args, flux, 0)
+        self.assertEqual(result["solar_nameplate_output_watts"], 50)
+        self.assertEqual(result["solar_nameplate_energy_wh"], 300)
+        self.assertEqual(result["battery_nominal_wh"], 420)
+        self.assertNotIn("solar_output_watts", result)
+        self.assertNotIn("solar_energy_wh", result)
+        self.assertNotIn("battery_usable_wh", result)
+
     def test_physical_model(self):
         args = self.site(
             "--panel-watts",
@@ -1327,6 +1361,8 @@ class SolarTest(LoggingTestCase):
             "30",
             "--panel-azimuth",
             "90",
+            "--tilted-load-ratio",
+            "6",
             "--battery-ah",
             "20",
             "--battery-volts",
@@ -1393,7 +1429,8 @@ class SolarTest(LoggingTestCase):
     def test_invalid_options(self):
         for extra in (
             ["--latitude", "91"],
-            ["--panel-tilt", "5"],
+            ["--panel-tilt", "5", "--tilted-load-ratio", "6"],
+            ["--panel-tilt", "5", "--panel-azimuth", "0", "--tilted-load-ratio", "0"],
             ["--battery-usable", "1.1"],
             ["--solar-load-ratio", "0"],
             ["--forecast-provider", "none"],
