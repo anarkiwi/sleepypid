@@ -561,6 +561,7 @@ def solar_options(parser):
     )
     for name, help_text in {
         "solar-load-ratio": "effective horizontal peak output divided by site demand",
+        "tilted-load-ratio": "effective peak output relative to load fitted at the configured tilt and bearing",
         "panel-watts": "array nameplate watts",
         "panel-yield": "net delivered fraction of nameplate output",
         "panel-tilt": "degrees from horizontal",
@@ -593,6 +594,7 @@ def validate_solar(args, parser):
         "battery_volts",
         "battery_usable",
         "solar_load_ratio",
+        "tilted_load_ratio",
         "forecast_refresh_hours",
         "forecast_max_age_hours",
         "forecast_days",
@@ -609,11 +611,16 @@ def validate_solar(args, parser):
         parser.error("invalid panel angles")
     if args.panel_tilt and args.panel_azimuth is None:
         parser.error("a tilted panel requires an azimuth")
-    if not (args.panel_watts and args.panel_yield and args.load_watts):
-        if args.panel_tilt or not args.solar_load_ratio:
-            parser.error(
-                "provide panel watts, yield and load watts or a horizontal solar load ratio"
-            )
+    if not solar_ratio(args):
+        option = "--tilted-load-ratio" if args.panel_tilt else "--solar-load-ratio"
+        parser.error(f"provide panel watts, yield and load watts or {option}")
+
+
+def solar_ratio(args):
+    """Use the fitted ratio for the forecast plane until all physical inputs exist."""
+    if args.panel_watts and args.panel_yield and args.load_watts:
+        return args.panel_watts * args.panel_yield / args.load_watts
+    return args.tilted_load_ratio if args.panel_tilt else args.solar_load_ratio
 
 
 def solar_query(args):
@@ -637,10 +644,8 @@ def solar_query(args):
 def solar_budget(args, hourly, now):
     """Integrate hourly mean flux over [now, now + 24h), clipping both ends."""
     end = now + 86400
-    stamp = (int(now // 3600) + 1) * 3600
-    ratio = args.solar_load_ratio
-    if args.panel_watts and args.panel_yield and args.load_watts:
-        ratio = args.panel_watts * args.panel_yield / args.load_watts
+    stamp = first_hour = (int(now // 3600) + 1) * 3600
+    ratio = solar_ratio(args)
     resource = balance = drawdown = peak = 0.0
     result = {"solar_forecast_valid": 0}
     if not isinstance(hourly, dict):
@@ -664,6 +669,15 @@ def solar_budget(args, hourly, now):
         solar_storage_load_hours=drawdown,
         solar_break_even_sun_hours=24 / ratio,
     )
+    if args.panel_watts:
+        result.update(
+            solar_nameplate_output_watts=args.panel_watts
+            * hourly[str(first_hour)]
+            / 1000,
+            solar_nameplate_energy_wh=args.panel_watts * resource,
+        )
+    if args.battery_ah and args.battery_volts:
+        result["battery_nominal_wh"] = args.battery_ah * args.battery_volts
     if args.load_watts:
         result.update(
             solar_effective_peak_watts=ratio * args.load_watts,
