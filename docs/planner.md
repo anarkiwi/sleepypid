@@ -53,11 +53,53 @@ A change in the reference array or seasonal differences in shading can
 invalidate a transfer between sites.
 
 Storage is the maximum drop from a running peak of cumulative net energy,
-in hours of awake demand. The ordinary calculation restarts after gaps.
-The `dark_gap` stress case assumes no production during gaps. The endpoints
-assume either unchanged demand or zero demand while the rails are off.
-Actual standby demand, startup cost and usable battery energy require
-independent measurements.
+in hours of awake demand. The planner masks bins where neither solar
+source is available. These bins contribute no demand, generation or uptime.
+The energy deficit carries across gaps without a recharge assumption.
+The exported curve marks both fields missing. Compare covered and uncovered
+hours before using the results. A gap can hide a depletion or a recovery.
+
+## Solve for a minimum reserve
+
+Add a `reserve` object to the planner JSON to maximize historical awake time
+under a minimum remaining fraction of **usable** battery energy. For example,
+a 6,144 Wh bank at 80% usable capacity supplies 4,915.2 Wh. A 50% floor
+allows 2,457.6 Wh of drawdown.
+
+```json
+{
+  "reserve": {
+    "usable_wh": 4915.2,
+    "minimum_fraction": 0.5,
+    "awake_watts": 25,
+    "standby_watts": 2.5
+  }
+}
+```
+
+The fraction defaults to 0.5. Use battery-side watts for both loads. Supply
+`panel_watts` and `panel_yield` at the top level with tilted irradiance to
+estimate awake watts from matched recoveries. The planner divides rated watts
+times net yield by the fitted plane ratio. An explicit `awake_watts` takes
+precedence. Exclude sleep and load changes during calibration. Curtailment
+and unequal stored energy at the voltage marker can bias this estimate.
+Standby demand remains an independent input.
+
+Use a sample interval no longer than the decision window. The replay starts
+full. At the first sleep opportunity after sunset the policy scales its
+evening allowance by the fraction of drawdown budget still available,
+rounding down to whole decision windows. At the floor it grants no extra
+time. The allowance expires at dawn. Regular wake lead and snooze limits
+apply after the allowance runs out.
+
+The solver compares all caps in decision-window increments up to one day.
+Wake and observation overhead can change discontinuously with the cap.
+The winning cap maximizes covered awake hours among feasible policies.
+A full-day cap can keep the site awake all night when charged. If no cap
+works, `feasible` is false and the cap is null. The curve then shows the
+smallest reserve violation. Review masked hours and test alternative loads.
+The result is an offline estimate. The daemon overlay retains its normal
+daylight policy and does not apply the adaptive cap.
 
 ## Configure the daemon
 

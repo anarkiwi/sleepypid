@@ -70,7 +70,7 @@ ENV PYTHONPATH=/app/sleepypid:/app
 COPY sleepypid/sleepypid.py sleepypid/
 COPY planner/ planner/
 RUN black --check planner && pylint --fail-under=9 planner/*.py
-RUN python -m pytest -n auto --dist=worksteal --cov=planner.inputs --cov=planner.model --cov=planner.replay --cov-fail-under=86 planner
+RUN python -m pytest -n auto --dist=worksteal --cov=planner.inputs --cov=planner.model --cov=planner.replay --cov=planner.reserve --cov-fail-under=86 planner
 
 # Runtime stage: the sleepypid daemon. Exposes Prometheus metrics on 9110.
 FROM base AS runtime

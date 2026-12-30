@@ -23,13 +23,12 @@ def test_missing():
     np.testing.assert_equal(hi, [1, 4])
 
 
-def test_blackout_stress():
-    """Report the effect of treating missing production as darkness separately."""
+def test_masked_energy():
+    """Missing observations contribute neither charge nor demand."""
     report = energy(np.array([0.0, np.nan, 0.0]), np.array([0.0, 1.0, 0.0]), 3600)
     assert report["uncovered_hours"] == 1
-    assert report["always_on_storage_load_hours"] == 1
-    assert report["dark_gap_always_on_load_hours"] == 3
-    assert report["dark_gap_zero_off_load_hours"] == 2
+    assert report["always_on_storage_load_hours"] == 2
+    assert report["scheduled_off_hours"] == 0
 
 
 def test_blend():
