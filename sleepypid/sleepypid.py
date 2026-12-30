@@ -367,6 +367,36 @@ def daylength_hours(day_of_year, latitude):
     return 24.0 - (24.0 / math.pi) * math.acos(arg)
 
 
+def daylight_bounds(solar_day, latitude, longitude):
+    """UTC sunrise and sunset for a local mean solar day since the Unix epoch."""
+    date = datetime.date(1970, 1, 1) + datetime.timedelta(days=int(solar_day))
+    year_days = datetime.date(date.year, 12, 31).timetuple().tm_yday
+    day = date.timetuple().tm_yday
+    phase = math.tau * (day - 1) / year_days
+    equation = 229.18 * (
+        0.000075
+        + 0.001868 * math.cos(phase)
+        - 0.032077 * math.sin(phase)
+        - 0.014615 * math.cos(2 * phase)
+        - 0.040849 * math.sin(2 * phase)
+    )
+    noon = solar_day * 86400 + 43200 - longitude * 240 - equation * 60
+    half = daylength_hours(day, latitude) * 1800
+    return noon - half, noon + half
+
+
+def night_sleep_minutes(args, now):
+    """Longest permitted sleep ending before the next sunrise margin."""
+    day = math.floor((now + args.longitude * 240) / 86400)
+    sunrise, sunset = daylight_bounds(day, args.latitude, args.longitude)
+    if sunrise <= now < sunset:
+        return 0
+    if now >= sunset:
+        sunrise, _ = daylight_bounds(day + 1, args.latitude, args.longitude)
+    spare = math.floor((sunrise - now) / 60) - args.wake_lead_mins
+    return min(spare, args.maxsleepmins) if spare >= args.minsleepmins else 0
+
+
 def seasonal_light(args, when=None):
     """Today's clear-sky solar energy as a fraction of the year's range [0,1].
 
@@ -1323,6 +1353,13 @@ def loop(args):
                 duty = policy_duty(
                     soc, args, (seasonal_scale, cloud_scale, charge_scale)
                 )
+                if args.daylight_priority:
+                    planned = 0
+                    if now >= MIN_VALID_UNIXTIME:
+                        planned = night_sleep_minutes(args, now)
+                        if response[MEAN_V] <= args.shutdownvoltage:
+                            planned = planned or args.minsleepmins
+                    duty = 0.0 if planned else 100.0
                 window_summary = {
                     "window_diffs": window_diffs,
                     "soc": soc,
@@ -1332,6 +1369,8 @@ def loop(args):
                     "forecast_duty_scale": cloud_scale,
                     "charging_duty_scale": charge_scale,
                 }
+                if args.daylight_priority:
+                    window_summary["planned_sleep_minutes"] = planned
                 if trend is not None:
                     window_summary["voltage_trend"] = trend
                 if forecast_enabled(args):
@@ -1343,8 +1382,12 @@ def loop(args):
                 except OSError:
                     pass
                 if args.sleepscript and (sample_count % args.window_samples == 0):
-                    duration = sleep_duty_seconds(
-                        duty, args.minsleepmins, args.maxsleepmins
+                    duration = (
+                        planned
+                        if args.daylight_priority
+                        else sleep_duty_seconds(
+                            duty, args.minsleepmins, args.maxsleepmins
+                        )
                     )
                     if duration and snooze(args, duration):
                         sys.exit(0)
@@ -1595,9 +1638,31 @@ def parse_args(argv=None):
         type=float,
         help="minutes between RTC syncs",
     )
+    parser.add_argument(
+        "--daylight-priority",
+        action="store_true",
+        help="stay awake by day and schedule bounded sleeps at night",
+    )
+    parser.add_argument(
+        "--wake-lead-mins",
+        type=int,
+        default=MIN_SLEEP_MINS,
+        help="minutes to allow for startup before sunrise",
+    )
     solar_options(parser)
     main_args = override_args(parser.parse_args(argv))
     validate_solar(main_args, parser)
+    if main_args.daylight_priority and not (
+        main_args.latitude is not None
+        and -90 < main_args.latitude < 90
+        and main_args.longitude is not None
+        and -180 <= main_args.longitude <= 180
+        and type(main_args.wake_lead_mins) is int
+        and main_args.wake_lead_mins >= 0
+    ):
+        parser.error(
+            "daylight priority requires site coordinates and a nonnegative wake lead"
+        )
     if not (
         isinstance(main_args.minsleepmins, int)
         and isinstance(main_args.maxsleepmins, int)

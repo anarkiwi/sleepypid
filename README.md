@@ -90,6 +90,9 @@ to estimate hourly solar output and the next 24 hours of energy balance.
 Supply site and hardware settings through a private `--argjson` file.
 See [solar monitoring](docs/solar.md) for inputs, metrics and limitations.
 
+The [offline planner](docs/planner.md) fits Fronius generation to battery
+recoveries and replays the optional `--daylight-priority` schedule.
+
 ## Sleep policy
 
 `--soc-sleep-gamma` shapes the state-of-charge duty curve. Optional
