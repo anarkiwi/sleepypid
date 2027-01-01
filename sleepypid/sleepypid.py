@@ -298,6 +298,10 @@ def log_prometheus(prometheus, obj):
     """Update Prometheus gauges from a telemetry object."""
     if not prometheus:
         return
+    if obj.get("plan_valid") == 0:
+        for name, gauge in prometheus_gauges.items():
+            if name.startswith("plan_"):
+                gauge.set(math.nan)
     if obj.get("solar_forecast_valid") == 0:
         for name, gauge in prometheus_gauges.items():
             if name.startswith("solar_"):
@@ -395,6 +399,126 @@ def night_sleep_minutes(args, now):
         sunrise, _ = daylight_bounds(day + 1, args.latitude, args.longitude)
     spare = math.floor((sunrise - now) / 60) - args.wake_lead_mins
     return min(spare, args.maxsleepmins) if spare >= args.minsleepmins else 0
+
+
+def forecast_slots(args, hourly, now):
+    """Integrate hour-ending irradiance over consecutive 15-minute windows."""
+    if not isinstance(hourly, dict):
+        return []
+    slots = []
+    for index in range(72 * 4):
+        start = now + index * 900
+        end = start + 900
+        boundary = (int(start // 3600) + 1) * 3600
+        first = hourly.get(str(boundary))
+        last = hourly.get(str(boundary + 3600)) if end > boundary else first
+        if not all(nonnegative(x) and x <= 2000 for x in (first, last)):
+            return []
+        overlap = max(0, end - boundary)
+        slots.append((first * (900 - overlap) + last * overlap) / 3600000)
+    return slots
+
+
+def required_energy(outputs, demands, reserve):
+    """Minimum energy after each slot to cover subsequent deficits."""
+    needed = reserve
+    floors = []
+    for generation, demand in reversed(list(zip(outputs, demands))):
+        floors.append(needed)
+        needed = max(reserve, needed + demand - generation)
+    return floors[::-1]
+
+
+def energy_plan(args, slots, now, soc):
+    """Reserve daytime service before allocating optional night windows."""
+    capacity = args.plan_capacity_hours
+    reserve = capacity * args.plan_reserve
+    energy = minimum = capacity * soc / 100
+    outputs = [x * solar_ratio(args) * args.plan_yield_factor for x in slots]
+    nights = [night_sleep_minutes(args, now + i * 900) for i in range(len(slots))]
+    standby = args.plan_standby_fraction / 4
+    # Budget a full observation window after each bounded sleep.
+    daytime = []
+    observe_at = -1
+    for i, night in enumerate(nights):
+        if night and i > observe_at:
+            observe_at = i + night // 15
+        daytime.append(standby if night and i < observe_at else 0.25)
+    priority = required_energy(outputs, daytime, reserve)
+    continuous = required_energy(outputs, [0.25] * len(slots), reserve)
+    result = dict(
+        plan_valid=1,
+        plan_soc_0h=soc,
+        plan_reserve_pct=args.plan_reserve * 100,
+        plan_yield_factor=args.plan_yield_factor,
+    )
+    awake = extra = remaining = 0
+    sleeping = False
+    for i, generation in enumerate(outputs):
+        night = nights[i]
+        floor = continuous[i] if night else priority[i]
+        affordable = energy + generation - 0.25 >= floor
+        if remaining:
+            remaining -= 1
+            sleeping = True
+        else:
+            observe = sleeping
+            sleeping = not (observe or affordable or generation >= 0.25)
+            if sleeping:
+                # Recheck daytime deficits within an hour, or before recovery.
+                limit = night // 15 if night else min(4, args.maxsleepmins // 15)
+                while remaining + 1 < limit and i + remaining + 1 < len(outputs):
+                    j = i + remaining + 1
+                    if bool(nights[j]) != bool(night) or outputs[j] >= 0.25:
+                        break
+                    remaining += 1
+            if i == 0:
+                result["planned_sleep_minutes"] = (
+                    (remaining + 1) * 15 if sleeping else 0
+                )
+                result["plan_reason"] = (
+                    (3 if night else 4) if sleeping else (2 if night else 1)
+                )
+        if not sleeping:
+            awake += 0.25
+            if night:
+                extra += 0.25
+        energy = min(
+            capacity, max(0, energy + generation - (standby if sleeping else 0.25))
+        )
+        minimum = min(minimum, energy)
+        if (i + 1) % 24 == 0:
+            result[f"plan_soc_{(i+1)//4}h"] = energy * 100 / capacity
+        if (i + 1) % 96 == 0:
+            result[f"plan_solar_{(i+1)//4}h"] = sum(slots[i - 95 : i + 1])
+    result.update(
+        plan_min_pct=minimum * 100 / capacity,
+        plan_extra_hours=extra,
+        plan_awake_hours=awake,
+    )
+    return result
+
+
+def scheduled_plan(args, forecast, now, voltage, soc):
+    """Keep local daylight scheduling on stale or incomplete input."""
+    valid_time = now >= MIN_VALID_UNIXTIME
+    night = night_sleep_minutes(args, now) if valid_time else 0
+    low = voltage <= args.shutdownvoltage
+    duration = night or (args.minsleepmins if low and valid_time else 0)
+    if not args.predictive:
+        return dict(planned_sleep_minutes=duration)
+    if (
+        valid_time
+        and not low
+        and forecast.origin is not None
+        and 0 <= now - forecast.origin < args.forecast_max_age_hours * 3600
+    ):
+        slots = forecast_slots(args, forecast.hourly, now)
+        if slots:
+            return energy_plan(args, slots, now, soc)
+    return dict(
+        planned_sleep_minutes=duration, plan_valid=0, plan_reason=5 if low else 0
+    )
 
 
 def seasonal_light(args, when=None):
@@ -589,7 +713,16 @@ def solar_options(parser):
         action="store_true",
         help="forecast the rolling 24-hour solar energy budget",
     )
+    parser.add_argument(
+        "--predictive",
+        action="store_true",
+        help="schedule from a rolling 72-hour forecast",
+    )
     for name, help_text in {
+        "plan-capacity-hours": "effective full pack capacity in awake load hours",
+        "plan-reserve": "protected fraction of the effective pack",
+        "plan-standby-fraction": "fraction of awake demand remaining during sleep",
+        "plan-yield-factor": "fraction of forecast generation credited",
         "solar-load-ratio": "effective horizontal peak output divided by site demand",
         "tilted-load-ratio": "effective peak output relative to load fitted at the configured tilt and bearing",
         "panel-watts": "array nameplate watts",
@@ -606,6 +739,26 @@ def solar_options(parser):
 
 def validate_solar(args, parser):
     """Require an explicit resource basis and avoid mixing calibration planes."""
+    if args.predictive and not (
+        args.solar_monitor
+        and args.daylight_priority
+        and args.forecast_days >= 4
+        and args.polltime * args.window_samples == 900
+        and args.minsleepmins == 15
+        and nonnegative(args.plan_capacity_hours)
+        and args.plan_capacity_hours > 0
+        and all(
+            nonnegative(x) and 0 < x <= 1
+            for x in (
+                args.plan_reserve,
+                args.plan_standby_fraction,
+                args.plan_yield_factor,
+            )
+        )
+    ):
+        parser.error(
+            "predictive scheduling requires solar monitoring, daylight priority, 4+ days, 15-minute windows and minimum sleep, capacity and fractions"
+        )
     if not args.solar_monitor:
         return
     if (
@@ -1354,11 +1507,8 @@ def loop(args):
                     soc, args, (seasonal_scale, cloud_scale, charge_scale)
                 )
                 if args.daylight_priority:
-                    planned = 0
-                    if now >= MIN_VALID_UNIXTIME:
-                        planned = night_sleep_minutes(args, now)
-                        if response[MEAN_V] <= args.shutdownvoltage:
-                            planned = planned or args.minsleepmins
+                    plan = scheduled_plan(args, forecast, now, response[MEAN_V], soc)
+                    planned = plan["planned_sleep_minutes"]
                     duty = 0.0 if planned else 100.0
                 window_summary = {
                     "window_diffs": window_diffs,
@@ -1370,7 +1520,7 @@ def loop(args):
                     "charging_duty_scale": charge_scale,
                 }
                 if args.daylight_priority:
-                    window_summary["planned_sleep_minutes"] = planned
+                    window_summary.update(plan)
                 if trend is not None:
                     window_summary["voltage_trend"] = trend
                 if forecast_enabled(args):

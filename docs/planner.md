@@ -127,3 +127,44 @@ models the regular schedule with a full shutdown timeout and a new
 observation window after each wake. It excludes boot latency, emergency
 shutdowns, missing sensor windows and failed wakes. Validate RTC ownership
 and recovery locally before enabling scheduled shutdown.
+
+## Live predictive scheduling
+
+Enable `predictive` alongside `daylight_priority` and `solar_monitor`.
+Use 15-minute sample windows and a 15-minute minimum sleep. Configure
+at least four forecast days. Five cover a rolling 72 hours across UTC
+midnight with a six-hour refresh and a twelve-hour expiry.
+
+Set these independent planning assumptions in the argument JSON.
+
+| Setting | Meaning |
+| --- | --- |
+| plan_capacity_hours | Effective full battery energy divided by awake demand |
+| plan_reserve | Protected fraction of that capacity |
+| plan_standby_fraction | Fraction of demand still powered during sleep |
+| plan_yield_factor | Fraction of forecast generation credited to the pack |
+
+The scheduler integrates hourly irradiance over quarter hours, applies
+the fitted solar-to-load ratio and discounts forecast production.
+Working backwards from the reserve, it calculates the charge required
+for continuous operation and for daylight service with bounded night
+sleeps. A night window needs the continuous budget. A daytime window
+needs the daylight budget. A window with enough generation to run the
+site can stay awake while the battery recovers. The forward projection
+clips energy at capacity and includes an observation window after each
+sleep. Daytime conservation sleeps last at most one hour. Each decision
+uses the current voltage-based charge estimate. The reserve is a target
+and cannot prevent discharge from loads that remain powered.
+
+A missing, expired, gapped or invalid forecast restores the local
+daylight schedule. The low-voltage rule takes precedence. Hardware
+cutoff and restart protection are independent.
+
+`plan_reason` reports fallback (0), daylight (1), night awake (2),
+night sleep (3), daytime conservation (4) or low voltage (5).
+When `plan_valid` is 1, `plan_soc_0h` through `plan_soc_72h` give
+six-hour charge estimates in percent. Compare `plan_min_pct` with
+`plan_reserve_pct`. `plan_awake_hours` includes `plan_extra_hours`
+during normal night sleep opportunities, including wake checks.
+`plan_solar_24h`, `plan_solar_48h` and `plan_solar_72h` are successive
+daily peak sun hours before applying `plan_yield_factor`.
