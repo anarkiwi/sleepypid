@@ -99,7 +99,7 @@ recoveries and replays the optional `--daylight-priority` schedule.
 `--winter-duty-scale`, `--forecast-duty-scale` and
 `--not-charging-duty-scale` multiply that duty. Each defaults to 1.
 Seasonal scaling uses latitude. Forecast scaling uses daily irradiation
-relative to clear sky. Solar budget and cycle monitoring have no direct
+relative to clear sky. With [predictive scheduling](docs/planner.md#live-predictive-scheduling), hourly solar forecasts drive bounded sleeps and reserve daytime service. Otherwise solar budget and cycle monitoring have no direct
 effect on the duty calculation.
 
 ## Prometheus metrics

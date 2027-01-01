@@ -1457,6 +1457,92 @@ class SolarTest(LoggingTestCase):
         self.assertEqual(prune_voltage_history(history, 100, 60), [[50, 12], [100, 13]])
 
 
+class PredictiveTest(unittest.TestCase):
+    def setUp(self):
+        self.options = [
+            "--predictive",
+            "--solar-monitor",
+            "--daylight-priority",
+            "--latitude",
+            "0",
+            "--longitude",
+            "0",
+            "--forecast-days",
+            "5",
+            "--solar-load-ratio",
+            "12",
+            "--minsleepmins",
+            "15",
+            "--maxsleepmins",
+            "345",
+            "--plan-capacity-hours",
+            "120",
+            "--plan-reserve",
+            "0.5",
+            "--plan-standby-fraction",
+            "0.85",
+            "--plan-yield-factor",
+            "0.7",
+        ]
+        self.args = sleepypid.parse_args(self.options)
+        self.now = datetime.datetime(
+            2026, 3, 20, tzinfo=datetime.timezone.utc
+        ).timestamp()
+        self.forecast = sleepypid.ForecastState()
+        self.forecast.origin = self.now
+        self.forecast.hourly = {str(int(self.now) + 3600 * i): 0 for i in range(1, 97)}
+
+    def plan(self, hour=0, soc=90, voltage=27):
+        return sleepypid.scheduled_plan(
+            self.args, self.forecast, self.now + 3600 * hour, voltage, soc
+        )
+
+    def test_sun_and_reserve(self):
+        dark = self.plan()
+        self.assertEqual(dark["plan_reason"], 3)
+        self.assertEqual(dark["planned_sleep_minutes"], 345)
+        self.assertEqual(self.plan(12)["planned_sleep_minutes"], 60)
+        self.assertLess(dark["plan_min_pct"], 50)
+        for i in range(9, 97):
+            if 9 <= i % 24 <= 16:
+                self.forecast.hourly[str(int(self.now) + 3600 * i)] = 750
+        sunny = self.plan()
+        self.assertEqual(sunny["plan_reason"], 2)
+        self.assertEqual(sunny["planned_sleep_minutes"], 0)
+        self.assertEqual(sunny["plan_awake_hours"], 72)
+        self.assertGreater(sunny["plan_extra_hours"], 0)
+        self.assertEqual(sunny["plan_solar_24h"], 6)
+        self.assertEqual(sunny["plan_soc_12h"], 100)
+        self.assertAlmostEqual(sunny["plan_min_pct"], 90 - 8 / 1.2)
+        self.assertEqual(self.plan(12, 40)["plan_reason"], 1)
+        self.assertEqual(self.plan(0, 51)["plan_reason"], 3)
+        self.assertEqual(self.plan(12, 90, self.args.shutdownvoltage)["plan_reason"], 5)
+
+    def test_bounds(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            for extra in [
+                ["--forecast-days", "3"],
+                ["--plan-reserve", "0"],
+                ["--plan-yield-factor", "1.1"],
+            ]:
+                with self.assertRaises(SystemExit):
+                    sleepypid.parse_args(self.options + extra)
+        self.forecast.origin = self.now - self.args.forecast_max_age_hours * 3600
+        self.assertEqual(self.plan()["plan_reason"], 0)
+        self.forecast.origin = self.now
+        self.forecast.hourly.pop(str(int(self.now) + 72 * 3600))
+        self.assertEqual(self.plan()["plan_valid"], 0)
+        self.assertEqual(self.plan(12)["planned_sleep_minutes"], 0)
+        self.forecast.hourly = None
+        self.assertEqual(self.plan()["planned_sleep_minutes"], 345)
+
+    def test_partial_hours(self):
+        self.forecast.hourly[str(int(self.now) + 3600)] = 600
+        self.assertAlmostEqual(self.plan(0.875)["plan_solar_24h"], 0.075)
+        self.forecast.hourly[str(int(self.now) + 3600)] = float("nan")
+        self.assertEqual(self.plan()["plan_valid"], 0)
+
+
 class LoopTestCase(LoggingTestCase):
     """loop and main"""
 
