@@ -11,7 +11,7 @@ COPY sleepypi/ /sleepypi/
 RUN clang-format --dry-run --Werror --style=LLVM /sleepypi/sleepypi.ino && \
     arduino-cli compile --fqbn arduino:avr:fio --output-dir /out /sleepypi
 
-FROM python:3.13-slim-bookworm AS simulator
+FROM python:3.15-slim-bookworm AS simulator
 RUN apt-get update && apt-get install -y --no-install-recommends g++ libsimavr-dev libelf-dev && \
     rm -rf /var/lib/apt/lists/*
 WORKDIR /test
@@ -50,7 +50,7 @@ RUN cd sleepypid && OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 \
     test_sleepypid.py
 RUN pysayme check --behaviour
 
-FROM python:3.13-slim AS planner_deps
+FROM python:3.15-slim AS planner_deps
 WORKDIR /app
 ENV PYTHONPATH=/app/sleepypid OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2 OMP_NUM_THREADS=2
 COPY requirements.txt .
